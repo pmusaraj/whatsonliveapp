@@ -13,6 +13,7 @@ struct ChannelsBrowserView: View {
     #if os(tvOS)
     @State private var tvSession: TVChannelSession?
     #else
+    @State private var isSearchPresented = false
     @State private var playingChannel: LiveChannel?
     #endif
     @State private var inspectedChannel: LiveChannel?
@@ -23,150 +24,182 @@ struct ChannelsBrowserView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if servers.isEmpty {
-                    ContentUnavailableView {
-                        Label("No Xtream Servers", systemImage: "tv")
-                    } description: {
-                        Text("Add an Xtream server in Settings to browse your live channels.")
-                    } actions: {
-                        Button("Go to Settings") {
-                            appStore.selectedTab = .settings
-                        }
-                        .buttonStyle(.borderedProminent)
+            VStack(spacing: 0) {
+                #if !os(tvOS)
+                EditorialScreenHeader(title: "Channels") {
+                    if !servers.isEmpty {
+                        EditorialHeaderIconButton(
+                            title: "Search Channels",
+                            systemImage: "magnifyingglass",
+                            isActive: isSearchPresented || !searchText.isEmpty,
+                            action: toggleSearch
+                        )
                     }
-                } else {
-                    VStack(spacing: 10) {
-                        HStack(spacing: 12) {
-                            Menu {
-                                Button {
-                                    viewModel.updateScope(.all)
-                                } label: {
-                                    filterMenuRow(
-                                        "All Channels (\(viewModel.visibleCount))",
-                                        isSelected: viewModel.scope == .all
-                                    )
-                                }
+                } filterBar: {
+                    if !servers.isEmpty {
+                        if isSearchPresented || !searchText.isEmpty {
+                            EditorialSearchBar(
+                                text: $searchText,
+                                prompt: "Search channels, categories, EPG",
+                                isPresented: $isSearchPresented
+                            )
+                        }
 
-                                Button {
-                                    viewModel.updateScope(.favorites)
-                                } label: {
-                                    filterMenuRow(
-                                        "Favorites (\(viewModel.favoritesCount))",
-                                        isSelected: viewModel.scope == .favorites
-                                    )
-                                }
+                        ChannelFilterBar(
+                            scope: viewModel.scope,
+                            visibleCount: viewModel.visibleCount,
+                            favoritesCount: viewModel.favoritesCount,
+                            categoryOptions: viewModel.categoryOptions,
+                            onSelectScope: viewModel.updateScope
+                        )
+                    }
+                }
+                #endif
 
-                                if !viewModel.categoryOptions.isEmpty {
-                                    Divider()
+                Group {
+                    if servers.isEmpty {
+                        ContentUnavailableView {
+                            Label("No Xtream Servers", systemImage: "tv")
+                        } description: {
+                            Text("Add an Xtream server in Settings to browse your live channels.")
+                        } actions: {
+                            Button("Go to Settings") {
+                                appStore.selectedTab = .settings
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    } else {
+                        VStack(spacing: 10) {
+                            #if os(tvOS)
+                            HStack(spacing: 12) {
+                                Menu {
+                                    Button {
+                                        viewModel.updateScope(.all)
+                                    } label: {
+                                        filterMenuRow(
+                                            "All Channels (\(viewModel.visibleCount))",
+                                            isSelected: viewModel.scope == .all
+                                        )
+                                    }
 
-                                    ForEach(viewModel.categoryOptions) { category in
-                                        Button {
-                                            viewModel.updateScope(.category(category.id))
-                                        } label: {
-                                            filterMenuRow(
-                                                "\(category.displayName) (\(category.count))",
-                                                isSelected: viewModel.scope == .category(category.id)
-                                            )
+                                    Button {
+                                        viewModel.updateScope(.favorites)
+                                    } label: {
+                                        filterMenuRow(
+                                            "Favorites (\(viewModel.favoritesCount))",
+                                            isSelected: viewModel.scope == .favorites
+                                        )
+                                    }
+
+                                    if !viewModel.categoryOptions.isEmpty {
+                                        Divider()
+
+                                        ForEach(viewModel.categoryOptions) { category in
+                                            Button {
+                                                viewModel.updateScope(.category(category.id))
+                                            } label: {
+                                                filterMenuRow(
+                                                    "\(category.displayName) (\(category.count))",
+                                                    isSelected: viewModel.scope == .category(category.id)
+                                                )
+                                            }
                                         }
                                     }
-                                }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: viewModel.scope == .favorites ? "star.fill" : "line.3.horizontal.decrease.circle")
-                                        .foregroundStyle(viewModel.scope == .favorites ? Theme.warningAmber : Theme.accentBlue)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: viewModel.scope == .favorites ? "star.fill" : "line.3.horizontal.decrease.circle")
+                                            .foregroundStyle(viewModel.scope == .favorites ? Theme.warningAmber : Theme.accentBlue)
 
-                                    Text(viewModel.currentFilterLabel)
-                                        .font(.subheadline)
-                                        .bold()
-                                        .foregroundStyle(Theme.textPrimary)
-                                        .lineLimit(1)
+                                        Text(viewModel.currentFilterLabel)
+                                            .font(.subheadline)
+                                            .bold()
+                                            .foregroundStyle(Theme.textPrimary)
+                                            .lineLimit(1)
 
-                                    Spacer(minLength: 8)
+                                        Spacer(minLength: 8)
 
-                                    Image(systemName: "chevron.up.chevron.down")
-                                        .font(.caption)
-                                        .foregroundStyle(Theme.textSecondary)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 11)
-                                .background(Theme.surfacePrimary, in: .rect(cornerRadius: 12))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 12)
-                                        .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
-                                }
-                            }
-
-                            #if os(tvOS)
-                            Button {
-                                appStore.selectedTab = .search
-                            } label: {
-                                Label("Search", systemImage: "magnifyingglass")
-                                    .font(.subheadline)
-                                    .foregroundStyle(Theme.textPrimary)
-                                    .padding(.horizontal, 18)
-                                    .padding(.vertical, 10)
-                                    .frame(minHeight: 48)
-                                    .background(Theme.surfacePrimary, in: Capsule())
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.caption)
+                                            .foregroundStyle(Theme.textSecondary)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 11)
+                                    .background(Theme.surfacePrimary, in: .rect(cornerRadius: 12))
                                     .overlay {
-                                        Capsule()
+                                        RoundedRectangle(cornerRadius: 12)
                                             .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
                                     }
-                            }
-                            .buttonStyle(TVPillFocusButtonStyle())
-                            #endif
-                        }
-                        .padding(.horizontal, Theme.screenPadding)
-                        .padding(.top, 6)
+                                }
 
-                        if viewModel.displayedItems.isEmpty {
-                            if !searchText.isEmpty {
-                                ContentUnavailableView.search
-                            } else {
-                                ContentUnavailableView {
-                                    Label("No Channels in Filter", systemImage: "line.3.horizontal.decrease.circle")
-                                } description: {
-                                    Text("No channels match this filter.")
+                                Button {
+                                    appStore.selectedTab = .search
+                                } label: {
+                                    Label("Search", systemImage: "magnifyingglass")
+                                        .font(.subheadline)
+                                        .foregroundStyle(Theme.textPrimary)
+                                        .padding(.horizontal, 18)
+                                        .padding(.vertical, 10)
+                                        .frame(minHeight: 48)
+                                        .background(Theme.surfacePrimary, in: Capsule())
+                                        .overlay {
+                                            Capsule()
+                                                .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
+                                        }
                                 }
+                                .buttonStyle(TVPillFocusButtonStyle())
                             }
-                        } else {
-                            ChannelBrowserListView(
-                                items: viewModel.displayedItems,
-                                onPlay: { item in
-                                    #if os(tvOS)
-                                    tvSession = TVChannelSession.build(
-                                        initialChannelID: item.id,
-                                        orderedChannelIDs: viewModel.filteredItems.map(\.id),
-                                        contextTitle: viewModel.currentFilterLabel,
-                                        modelContext: modelContext,
-                                        serversByID: serversByID
-                                    )
-                                    #else
-                                    playingChannel = fetchChannel(id: item.id)
-                                    #endif
-                                },
-                                onInspect: { item in
-                                    inspectedChannel = fetchChannel(id: item.id)
-                                },
-                                onToggleFavorite: { item in
-                                    viewModel.applyFavorite(channelID: item.id, isFavorite: !item.isFavorite)
-                                    serverStore.toggleFavorite(channelID: item.id, modelContext: modelContext)
-                                },
-                                onRowAppear: { id in
-                                    viewModel.loadMoreIfNeeded(currentItemID: id)
+                            .padding(.horizontal, Theme.screenPadding)
+                            .padding(.top, 6)
+                            #endif
+
+                            if viewModel.displayedItems.isEmpty {
+                                if !searchText.isEmpty {
+                                    ContentUnavailableView.search(text: searchText)
+                                } else {
+                                    ContentUnavailableView {
+                                        Label("No Channels in Filter", systemImage: "line.3.horizontal.decrease.circle")
+                                    } description: {
+                                        Text("No channels match this filter.")
+                                    }
                                 }
-                            )
+                            } else {
+                                ChannelBrowserListView(
+                                    items: viewModel.displayedItems,
+                                    onPlay: { item in
+                                        #if os(tvOS)
+                                        tvSession = TVChannelSession.build(
+                                            initialChannelID: item.id,
+                                            orderedChannelIDs: viewModel.filteredItems.map(\.id),
+                                            contextTitle: viewModel.currentFilterLabel,
+                                            modelContext: modelContext,
+                                            serversByID: serversByID
+                                        )
+                                        #else
+                                        playingChannel = fetchChannel(id: item.id)
+                                        #endif
+                                    },
+                                    onInspect: { item in
+                                        inspectedChannel = fetchChannel(id: item.id)
+                                    },
+                                    onToggleFavorite: { item in
+                                        viewModel.applyFavorite(channelID: item.id, isFavorite: !item.isFavorite)
+                                        serverStore.toggleFavorite(channelID: item.id, modelContext: modelContext)
+                                    },
+                                    onRowAppear: { id in
+                                        viewModel.loadMoreIfNeeded(currentItemID: id)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(Theme.canvasBackground)
-            #if os(tvOS)
-            .toolbar(.hidden, for: .navigationBar)
-            #else
-            .navigationTitle("Channels")
-            .searchable(text: $searchText, prompt: "Search channels, categories, EPG")
+            #if !os(tvOS)
+            .animation(.snappy(duration: 0.2), value: isSearchPresented)
             #endif
+            .toolbar(.hidden, for: .navigationBar)
             .task(id: serverStore.catalogRevision) {
                 viewModel.loadIfNeeded(
                     from: modelContext,
@@ -224,6 +257,18 @@ struct ChannelsBrowserView: View {
         return try? modelContext.fetch(descriptor).first
     }
 
+    #if !os(tvOS)
+    private func toggleSearch() {
+        if isSearchPresented || !searchText.isEmpty {
+            searchText = ""
+            isSearchPresented = false
+        } else {
+            isSearchPresented = true
+        }
+    }
+    #endif
+
+    #if os(tvOS)
     @ViewBuilder
     private func filterMenuRow(_ title: String, isSelected: Bool) -> some View {
         if isSelected {
@@ -232,4 +277,5 @@ struct ChannelsBrowserView: View {
             Text(title)
         }
     }
+    #endif
 }

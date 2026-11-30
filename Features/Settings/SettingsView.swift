@@ -32,180 +32,195 @@ struct SettingsView: View {
         @Bindable var bindableCloudSyncStore = cloudSyncStore
 
         NavigationStack {
-            List {
-                Section("Servers & Playlists") {
-                    if servers.isEmpty {
-                        Button {
-                            showingAddServer = true
-                        } label: {
-                            Label("Add Server or Playlist", systemImage: "plus.circle.fill")
-                                .foregroundStyle(Theme.accentBlue)
-                        }
-                        .listRowBackground(Theme.surfacePrimary)
-                    } else {
-                        ForEach(servers) { server in
-                            NavigationLink(value: SettingsRoute.serverDetail(server.id)) {
-                                ServerStatusCard(
-                                    server: server,
-                                    totalChannels: totalChannelsByServerID[server.id] ?? 0,
-                                    enabledChannels: enabledChannelsByServerID[server.id] ?? 0,
-                                    isSyncing: serverStore.isSyncing(server.id),
-                                    onSyncNow: { syncServer(server) }
-                                )
+            VStack(spacing: 0) {
+                #if !os(tvOS)
+                EditorialScreenHeader(title: "Settings") {
+                    EditorialHeaderIconButton(
+                        title: "Add Server",
+                        systemImage: "plus",
+                        action: { showingAddServer = true }
+                    )
+                }
+                #endif
+
+                List {
+                    Section("Servers & Playlists") {
+                        if servers.isEmpty {
+                            Button {
+                                showingAddServer = true
+                            } label: {
+                                Label("Add Server or Playlist", systemImage: "plus.circle.fill")
+                                    .foregroundStyle(Theme.accentBlue)
                             }
                             .listRowBackground(Theme.surfacePrimary)
+                        } else {
+                            ForEach(servers) { server in
+                                NavigationLink(value: SettingsRoute.serverDetail(server.id)) {
+                                    ServerStatusCard(
+                                        server: server,
+                                        totalChannels: totalChannelsByServerID[server.id] ?? 0,
+                                        enabledChannels: enabledChannelsByServerID[server.id] ?? 0,
+                                        isSyncing: serverStore.isSyncing(server.id),
+                                        onSyncNow: { syncServer(server) }
+                                    )
+                                }
+                                .listRowBackground(Theme.surfacePrimary)
+                            }
                         }
                     }
-                }
 
-                Section {
-                    Toggle("iCloud Sync", isOn: $bindableCloudSyncStore.isSyncEnabled)
-                        .tint(Theme.statusGreen)
-                        .listRowBackground(Theme.surfacePrimary)
-
-                    if cloudSyncStore.isSyncEnabled {
-                        LabeledContent("Status", value: cloudSyncStore.status.label)
+                    Section {
+                        Toggle("iCloud Sync", isOn: $bindableCloudSyncStore.isSyncEnabled)
+                            .tint(Theme.statusGreen)
                             .listRowBackground(Theme.surfacePrimary)
 
-                        if let lastSyncedAt = cloudSyncStore.lastSyncedAt {
-                            LabeledContent("Last Synced") {
-                                Text(lastSyncedAt, format: .relative(presentation: .named))
+                        if cloudSyncStore.isSyncEnabled {
+                            LabeledContent("Status", value: cloudSyncStore.status.label)
+                                .listRowBackground(Theme.surfacePrimary)
+
+                            if let lastSyncedAt = cloudSyncStore.lastSyncedAt {
+                                LabeledContent("Last Synced") {
+                                    Text(lastSyncedAt, format: .relative(presentation: .named))
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                .listRowBackground(Theme.surfacePrimary)
+                            }
+
+                            Button {
+                                triggerCloudSync()
+                            } label: {
+                                HStack {
+                                    Text("Sync Now")
+                                    Spacer()
+                                    if cloudSyncStore.status == .syncing {
+                                        ProgressView()
+                                            .platformSmallControlSize()
+                                    }
+                                }
+                            }
+                            .disabled(cloudSyncStore.status == .syncing)
+                            .listRowBackground(Theme.surfacePrimary)
+                        }
+                    } header: {
+                        Text("iCloud Sync")
+                    } footer: {
+                        Text("Syncs your servers (with encrypted credentials), enabled categories, favorites, and preferences across iPhone, iPad, and Apple TV.")
+                    }
+
+                    Section("Regions & Grid") {
+                        NavigationLink(value: SettingsRoute.preferredRegions) {
+                            LabeledContent(
+                                "Preferred Regions",
+                                value: appStore.preferredRegions.map(\.shortLabel).joined(separator: ", ")
+                            )
+                        }
+                        .listRowBackground(Theme.surfacePrimary)
+
+                        Toggle("Watchable Events Only", isOn: $bindableAppStore.watchableOnly)
+                            .tint(Theme.statusGreen)
+                            .listRowBackground(Theme.surfacePrimary)
+                    }
+
+                    Section {
+                        Picker("Player Engine", selection: $bindableAppStore.preferredEngine) {
+                            ForEach(PlaybackEngineType.allCases) { engine in
+                                Text(engine.displayName).tag(engine)
+                            }
+                        }
+                        .listRowBackground(Theme.surfacePrimary)
+
+                        Toggle("Auto-Play Best Channel", isOn: $bindableAppStore.autoPlayTopChannel)
+                            .tint(Theme.statusGreen)
+                            .listRowBackground(Theme.surfacePrimary)
+
+                        Toggle("Hardware Deinterlacing", isOn: $bindableAppStore.hardwareDeinterlace)
+                            .tint(Theme.statusGreen)
+                            .listRowBackground(Theme.surfacePrimary)
+
+                        #if !os(tvOS)
+                        Toggle("Auto Picture in Picture", isOn: $bindableAppStore.backgroundPiPEnabled)
+                            .tint(Theme.statusGreen)
+                            .listRowBackground(Theme.surfacePrimary)
+                        #endif
+                    } header: {
+                        Text("Playback")
+                    } footer: {
+                        #if !os(tvOS)
+                        Text("Automatically starts Picture in Picture when minimizing the app during HLS playback with Native AVPlayer (falls back to VLC if needed).")
+                        #endif
+                    }
+
+                    Section("Schedule Data Source") {
+                        LabeledContent("Provider", value: "heywhatson.tv")
+                            .listRowBackground(Theme.surfacePrimary)
+
+                        if let generatedAt = sportsGridStore.feedGeneratedAt {
+                            LabeledContent("Last Updated") {
+                                Text(generatedAt, format: .relative(presentation: .named))
                                     .foregroundStyle(Theme.textSecondary)
                             }
                             .listRowBackground(Theme.surfacePrimary)
                         }
 
+                        NavigationLink(value: SettingsRoute.diagnostics) {
+                            Label("Match Diagnostics", systemImage: "waveform.path.ecg")
+                        }
+                        .listRowBackground(Theme.surfacePrimary)
+
                         Button {
-                            triggerCloudSync()
+                            refreshFeed()
                         } label: {
                             HStack {
-                                Text("Sync Now")
+                                Text("Refresh Sports Schedule")
                                 Spacer()
-                                if cloudSyncStore.status == .syncing {
+                                if sportsGridStore.isLoading {
                                     ProgressView()
                                         .platformSmallControlSize()
                                 }
                             }
                         }
-                        .disabled(cloudSyncStore.status == .syncing)
-                        .listRowBackground(Theme.surfacePrimary)
-                    }
-                } header: {
-                    Text("iCloud Sync")
-                } footer: {
-                    Text("Syncs your servers (with encrypted credentials), enabled categories, favorites, and preferences across iPhone, iPad, and Apple TV.")
-                }
-
-                Section("Regions & Grid") {
-                    NavigationLink(value: SettingsRoute.preferredRegions) {
-                        LabeledContent(
-                            "Preferred Regions",
-                            value: appStore.preferredRegions.map(\.shortLabel).joined(separator: ", ")
-                        )
-                    }
-                    .listRowBackground(Theme.surfacePrimary)
-
-                    Toggle("Watchable Events Only", isOn: $bindableAppStore.watchableOnly)
-                        .tint(Theme.statusGreen)
-                        .listRowBackground(Theme.surfacePrimary)
-                }
-
-                Section {
-                    Picker("Player Engine", selection: $bindableAppStore.preferredEngine) {
-                        ForEach(PlaybackEngineType.allCases) { engine in
-                            Text(engine.displayName).tag(engine)
-                        }
-                    }
-                    .listRowBackground(Theme.surfacePrimary)
-
-                    Toggle("Auto-Play Best Channel", isOn: $bindableAppStore.autoPlayTopChannel)
-                        .tint(Theme.statusGreen)
-                        .listRowBackground(Theme.surfacePrimary)
-
-                    Toggle("Hardware Deinterlacing", isOn: $bindableAppStore.hardwareDeinterlace)
-                        .tint(Theme.statusGreen)
-                        .listRowBackground(Theme.surfacePrimary)
-
-                    #if !os(tvOS)
-                    Toggle("Auto Picture in Picture", isOn: $bindableAppStore.backgroundPiPEnabled)
-                        .tint(Theme.statusGreen)
-                        .listRowBackground(Theme.surfacePrimary)
-                    #endif
-                } header: {
-                    Text("Playback")
-                } footer: {
-                    #if !os(tvOS)
-                    Text("Automatically starts Picture in Picture when minimizing the app during HLS playback with Native AVPlayer (falls back to VLC if needed).")
-                    #endif
-                }
-
-                Section("Schedule Data Source") {
-                    LabeledContent("Provider", value: "heywhatson.tv")
-                        .listRowBackground(Theme.surfacePrimary)
-
-                    if let generatedAt = sportsGridStore.feedGeneratedAt {
-                        LabeledContent("Last Updated") {
-                            Text(generatedAt, format: .relative(presentation: .named))
-                                .foregroundStyle(Theme.textSecondary)
-                        }
+                        .disabled(sportsGridStore.isLoading)
                         .listRowBackground(Theme.surfacePrimary)
                     }
 
-                    NavigationLink(value: SettingsRoute.diagnostics) {
-                        Label("Match Diagnostics", systemImage: "waveform.path.ecg")
-                    }
-                    .listRowBackground(Theme.surfacePrimary)
+                    Section {
+                        LabeledContent("Version", value: appVersionLabel)
+                            .listRowBackground(Theme.surfacePrimary)
 
-                    Button {
-                        refreshFeed()
-                    } label: {
-                        HStack {
-                            Text("Refresh Sports Schedule")
-                            Spacer()
-                            if sportsGridStore.isLoading {
-                                ProgressView()
-                                    .platformSmallControlSize()
+                        #if !os(tvOS)
+                        if let privacyURL = URL(string: "https://heywhatson.tv/privacy/") {
+                            Link(destination: privacyURL) {
+                                Label("Privacy Policy", systemImage: "hand.raised")
                             }
+                            .listRowBackground(Theme.surfacePrimary)
                         }
+
+                        if let supportURL = URL(string: "https://heywhatson.tv/support/") {
+                            Link(destination: supportURL) {
+                                Label("Support & FAQ", systemImage: "questionmark.circle")
+                            }
+                            .listRowBackground(Theme.surfacePrimary)
+                        }
+                        #else
+                        LabeledContent("Privacy Policy", value: "heywhatson.tv/privacy")
+                            .listRowBackground(Theme.surfacePrimary)
+
+                        LabeledContent("Support", value: "heywhatson.tv/support")
+                            .listRowBackground(Theme.surfacePrimary)
+                        #endif
+                    } header: {
+                        Text("About")
+                    } footer: {
+                        Text("What's On Live is a live sports schedule guide and media player. It does not provide, host, or include any TV channels, playlists, or media streams. You must connect your own authorized Xtream server or M3U playlist.")
                     }
-                    .disabled(sportsGridStore.isLoading)
-                    .listRowBackground(Theme.surfacePrimary)
                 }
-
-                Section {
-                    LabeledContent("Version", value: appVersionLabel)
-                        .listRowBackground(Theme.surfacePrimary)
-
-                    #if !os(tvOS)
-                    if let privacyURL = URL(string: "https://heywhatson.tv/privacy/") {
-                        Link(destination: privacyURL) {
-                            Label("Privacy Policy", systemImage: "hand.raised")
-                        }
-                        .listRowBackground(Theme.surfacePrimary)
-                    }
-
-                    if let supportURL = URL(string: "https://heywhatson.tv/support/") {
-                        Link(destination: supportURL) {
-                            Label("Support & FAQ", systemImage: "questionmark.circle")
-                        }
-                        .listRowBackground(Theme.surfacePrimary)
-                    }
-                    #else
-                    LabeledContent("Privacy Policy", value: "heywhatson.tv/privacy")
-                        .listRowBackground(Theme.surfacePrimary)
-
-                    LabeledContent("Support", value: "heywhatson.tv/support")
-                        .listRowBackground(Theme.surfacePrimary)
-                    #endif
-                } header: {
-                    Text("About")
-                } footer: {
-                    Text("What's On Live is a live sports schedule guide and media player. It does not provide, host, or include any TV channels, playlists, or media streams. You must connect your own authorized Xtream server or M3U playlist.")
-                }
+                .platformGroupedListStyle()
+                .platformHideScrollBackground()
+                .platformCompactListTopMargin()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .platformGroupedListStyle()
-            .platformHideScrollBackground()
             .background(Theme.canvasBackground)
+            #if os(tvOS)
             .navigationTitle("Settings")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -214,6 +229,9 @@ struct SettingsView: View {
                     }
                 }
             }
+            #else
+            .toolbar(.hidden, for: .navigationBar)
+            #endif
             .navigationDestination(for: SettingsRoute.self) { route in
                 switch route {
                 case .preferredRegions:

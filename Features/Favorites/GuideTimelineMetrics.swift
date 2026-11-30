@@ -22,7 +22,7 @@ struct GuideTimelineMetrics: Hashable, Sendable {
         self.pointsPerMinute = isRegularWidth ? 4.6 : 3.8
         self.channelColumnWidth = isRegularWidth ? 172 : 116
         self.rowHeight = 74
-        self.headerHeight = 38
+        self.headerHeight = isRegularWidth ? 36 : 32
         #endif
     }
 

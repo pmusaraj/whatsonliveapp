@@ -155,6 +155,7 @@ struct ServerDetailView: View {
             }
         }
         .background(Theme.canvasBackground)
+        .platformVisibleNavigationBar()
         .alert("Sync Error", isPresented: $isShowingSyncError) {
         } message: {
             Text(syncError ?? "")

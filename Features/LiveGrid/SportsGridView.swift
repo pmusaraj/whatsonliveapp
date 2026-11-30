@@ -55,35 +55,15 @@ struct SportsGridView: View {
                     searchText: searchText
                 )
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        #if !os(tvOS)
-                        EditorialDeskHeader(
+                VStack(spacing: 0) {
+                    #if !os(tvOS)
+                    EditorialScreenHeader(title: .masthead(hasLiveEvents: allLiveCount > 0)) {
+                        LiveMastheadStats(
                             liveCount: allLiveCount,
                             totalCount: allEventsCount,
                             isWatchableOnly: appStore.watchableOnly
                         )
-                        #endif
-
-                        #if os(tvOS)
-                        HStack(spacing: 12) {
-                            if allEventsCount > 0 {
-                                SportFilterBar(
-                                    editorsPicksCount: editorsPicksCount,
-                                    allEventsCount: allEventsCount,
-                                    sportCounts: sportCounts,
-                                    selectedFilter: $bindableAppStore.selectedHomeFilter,
-                                    horizontalPadding: 0
-                                )
-                            } else {
-                                Spacer(minLength: 0)
-                            }
-
-                            tvUtilityControls
-                        }
-                        .padding(.horizontal, Theme.screenPadding)
-                        .focusSection()
-                        #else
+                    } filterBar: {
                         if allEventsCount > 0 {
                             SportFilterBar(
                                 editorsPicksCount: editorsPicksCount,
@@ -92,126 +72,151 @@ struct SportsGridView: View {
                                 selectedFilter: $bindableAppStore.selectedHomeFilter
                             )
                         }
-                        #endif
+                    }
+                    #endif
 
-                        if servers.isEmpty {
-                            ConnectServerBannerView {
-                                showingAddServer = true
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            #if os(tvOS)
+                            HStack(spacing: 12) {
+                                if allEventsCount > 0 {
+                                    SportFilterBar(
+                                        editorsPicksCount: editorsPicksCount,
+                                        allEventsCount: allEventsCount,
+                                        sportCounts: sportCounts,
+                                        selectedFilter: $bindableAppStore.selectedHomeFilter,
+                                        horizontalPadding: 0
+                                    )
+                                } else {
+                                    Spacer(minLength: 0)
+                                }
+
+                                tvUtilityControls
                             }
                             .padding(.horizontal, Theme.screenPadding)
-                        }
+                            .focusSection()
+                            #endif
 
-                        if sportsGridStore.isLoading && sportsGridStore.events.isEmpty {
-                            ProgressView("Loading live sports schedule...")
-                                .frame(maxWidth: .infinity, minHeight: 220)
-                        } else if let error = sportsGridStore.errorMessage, sportsGridStore.events.isEmpty {
-                            ContentUnavailableView {
-                                Label("Could Not Load Schedule", systemImage: "wifi.exclamationmark")
-                            } description: {
-                                Text(error)
-                            } actions: {
-                                Button("Retry") {
-                                    Task {
-                                        await reloadFeed(force: true)
-                                    }
+                            if servers.isEmpty {
+                                ConnectServerBannerView {
+                                    showingAddServer = true
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .padding(.horizontal, Theme.screenPadding)
                             }
-                            .frame(maxWidth: .infinity, minHeight: 260)
-                        } else if liveEvents.isEmpty && soonEvents.isEmpty && laterEvents.isEmpty {
-                            if !searchText.isEmpty {
-                                ContentUnavailableView.search
-                                    .frame(maxWidth: .infinity, minHeight: 260)
-                            } else if appStore.selectedHomeFilter == .editorsPicks && allEventsCount > 0 {
+
+                            if sportsGridStore.isLoading && sportsGridStore.events.isEmpty {
+                                ProgressView("Loading live sports schedule...")
+                                    .frame(maxWidth: .infinity, minHeight: 220)
+                            } else if let error = sportsGridStore.errorMessage, sportsGridStore.events.isEmpty {
                                 ContentUnavailableView {
-                                    Label("No Editor's Picks Right Now", systemImage: "sparkles")
+                                    Label("Could Not Load Schedule", systemImage: "wifi.exclamationmark")
                                 } description: {
-                                    Text("There are ^[\(allEventsCount) live and upcoming event](inflect: true) available in All Sports.")
+                                    Text(error)
                                 } actions: {
-                                    Button("Show All Sports") {
-                                        appStore.selectedHomeFilter = .all
+                                    Button("Retry") {
+                                        Task {
+                                            await reloadFeed(force: true)
+                                        }
                                     }
                                     .buttonStyle(.borderedProminent)
-
-                                    if appStore.watchableOnly {
-                                        Button("Show All Events") {
-                                            appStore.watchableOnly = false
-                                        }
-                                        .buttonStyle(.bordered)
-                                    }
                                 }
                                 .frame(maxWidth: .infinity, minHeight: 260)
+                            } else if liveEvents.isEmpty && soonEvents.isEmpty && laterEvents.isEmpty {
+                                if !searchText.isEmpty {
+                                    ContentUnavailableView.search
+                                        .frame(maxWidth: .infinity, minHeight: 260)
+                                } else if appStore.selectedHomeFilter == .editorsPicks && allEventsCount > 0 {
+                                    ContentUnavailableView {
+                                        Label("No Editor's Picks Right Now", systemImage: "sparkles")
+                                    } description: {
+                                        Text("There are ^[\(allEventsCount) live and upcoming event](inflect: true) available in All Sports.")
+                                    } actions: {
+                                        Button("Show All Sports") {
+                                            appStore.selectedHomeFilter = .all
+                                        }
+                                        .buttonStyle(.borderedProminent)
+
+                                        if appStore.watchableOnly {
+                                            Button("Show All Events") {
+                                                appStore.watchableOnly = false
+                                            }
+                                            .buttonStyle(.bordered)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 260)
+                                } else {
+                                    ContentUnavailableView {
+                                        Label("No Events Available", systemImage: "sportscourt")
+                                    } description: {
+                                        Text(appStore.watchableOnly
+                                            ? "Turn off Watchable Only or sync more server categories to see upcoming sports."
+                                            : {
+                                                #if os(tvOS)
+                                                "Select Refresh to update the live sports guide."
+                                                #else
+                                                "Pull down to refresh the live sports guide."
+                                                #endif
+                                            }())
+                                    } actions: {
+                                        if appStore.watchableOnly {
+                                            Button("Show All Events") {
+                                                appStore.watchableOnly = false
+                                            }
+                                            .buttonStyle(.bordered)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 260)
+                                }
                             } else {
-                                ContentUnavailableView {
-                                    Label("No Events Available", systemImage: "sportscourt")
-                                } description: {
-                                    Text(appStore.watchableOnly
-                                        ? "Turn off Watchable Only or sync more server categories to see upcoming sports."
-                                        : {
-                                            #if os(tvOS)
-                                            "Select Refresh to update the live sports guide."
-                                            #else
-                                            "Pull down to refresh the live sports guide."
-                                            #endif
-                                        }())
-                                } actions: {
-                                    if appStore.watchableOnly {
-                                        Button("Show All Events") {
-                                            appStore.watchableOnly = false
-                                        }
-                                        .buttonStyle(.bordered)
-                                    }
+                                if !liveEvents.isEmpty {
+                                    SportsGridSection(
+                                        title: "LIVE NOW",
+                                        showsLiveIndicator: true,
+                                        events: liveEvents,
+                                        matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
+                                        isResolvingChannels: sportsGridStore.isResolvingChannels,
+                                        now: now
+                                    )
                                 }
-                                .frame(maxWidth: .infinity, minHeight: 260)
-                            }
-                        } else {
-                            if !liveEvents.isEmpty {
-                                SportsGridSection(
-                                    title: "LIVE NOW",
-                                    showsLiveIndicator: true,
-                                    events: liveEvents,
-                                    matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
-                                    isResolvingChannels: sportsGridStore.isResolvingChannels,
-                                    now: now
-                                )
-                            }
 
-                            if !soonEvents.isEmpty {
-                                SportsGridSection(
-                                    title: "STARTING SOON",
-                                    showsLiveIndicator: false,
-                                    events: soonEvents,
-                                    matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
-                                    isResolvingChannels: sportsGridStore.isResolvingChannels,
-                                    now: now
-                                )
-                            }
+                                if !soonEvents.isEmpty {
+                                    SportsGridSection(
+                                        title: "STARTING SOON",
+                                        showsLiveIndicator: false,
+                                        events: soonEvents,
+                                        matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
+                                        isResolvingChannels: sportsGridStore.isResolvingChannels,
+                                        now: now
+                                    )
+                                }
 
-                            if !laterEvents.isEmpty {
-                                SportsGridSection(
-                                    title: "UPCOMING",
-                                    showsLiveIndicator: false,
-                                    events: laterEvents,
-                                    matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
-                                    isResolvingChannels: sportsGridStore.isResolvingChannels,
-                                    now: now
-                                )
+                                if !laterEvents.isEmpty {
+                                    SportsGridSection(
+                                        title: "UPCOMING",
+                                        showsLiveIndicator: false,
+                                        events: laterEvents,
+                                        matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
+                                        isResolvingChannels: sportsGridStore.isResolvingChannels,
+                                        now: now
+                                    )
+                                }
                             }
                         }
+                        #if os(tvOS)
+                        .padding(.top, 4)
+                        .padding(.bottom, 24)
+                        #else
+                        .padding(.top, 10)
+                        .padding(.bottom, 16)
+                        #endif
                     }
-                    #if os(tvOS)
-                    .padding(.top, 4)
-                    .padding(.bottom, 24)
-                    #else
-                    .padding(.top, 6)
-                    .padding(.bottom, 16)
-                    #endif
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .platformVisibleScrollBackground()
+                    .platformRefreshable {
+                        await reloadFeed(force: true)
+                    }
                 }
-                .platformVisibleScrollBackground()
                 .background(Theme.canvasBackground)
-                .platformRefreshable {
-                    await reloadFeed(force: true)
-                }
             }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: SportsEvent.self) { event in

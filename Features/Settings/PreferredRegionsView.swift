@@ -76,6 +76,7 @@ struct PreferredRegionsView: View {
         .platformHideScrollBackground()
         .background(Theme.canvasBackground)
         .navigationTitle("Preferred Regions")
+        .platformVisibleNavigationBar()
         #if !os(tvOS)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

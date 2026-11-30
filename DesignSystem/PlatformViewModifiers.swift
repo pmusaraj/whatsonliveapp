@@ -20,6 +20,15 @@ extension View {
     }
 
     @ViewBuilder
+    func platformCompactListTopMargin() -> some View {
+        #if os(tvOS)
+        self
+        #else
+        contentMargins(.top, Theme.listTopContentMargin, for: .scrollContent)
+        #endif
+    }
+
+    @ViewBuilder
     func platformVisibleScrollBackground() -> some View {
         #if os(tvOS)
         self
@@ -34,6 +43,15 @@ extension View {
         self
         #else
         navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+
+    @ViewBuilder
+    func platformVisibleNavigationBar() -> some View {
+        #if os(tvOS)
+        self
+        #else
+        toolbar(.visible, for: .navigationBar)
         #endif
     }
 

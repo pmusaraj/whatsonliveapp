@@ -11,6 +11,9 @@ struct ScheduleView: View {
 
     @State private var searchText = ""
     @State private var selectedDay: Date?
+    #if !os(tvOS)
+    @State private var isSearchPresented = false
+    #endif
 
     var body: some View {
         NavigationStack {
@@ -24,6 +27,65 @@ struct ScheduleView: View {
                 let grouped = groupedEvents(from: active, selectedDay: effectiveSelectedDay)
 
                 VStack(spacing: 0) {
+                    #if !os(tvOS)
+                    EditorialScreenHeader(title: "Schedule") {
+                        HStack(spacing: 8) {
+                            EditorialHeaderIconButton(
+                                title: "Search Schedule",
+                                systemImage: "magnifyingglass",
+                                isActive: isSearchPresented || !searchText.isEmpty,
+                                action: toggleSearch
+                            )
+
+                            if !servers.isEmpty {
+                                EditorialHeaderIconButton(
+                                    title: "Watchable Only",
+                                    systemImage: appStore.watchableOnly ? "checkmark.circle.fill" : "line.3.horizontal.decrease.circle",
+                                    isActive: appStore.watchableOnly,
+                                    activeTint: Theme.statusGreen,
+                                    accessibilityValueText: appStore.watchableOnly ? "On" : "Off",
+                                    action: { appStore.watchableOnly.toggle() }
+                                )
+                            }
+                        }
+                    } filterBar: {
+                        if isSearchPresented || !searchText.isEmpty {
+                            EditorialSearchBar(
+                                text: $searchText,
+                                prompt: "Filter schedule",
+                                isPresented: $isSearchPresented
+                            )
+                        }
+
+                        if !days.isEmpty {
+                            ScrollView(.horizontal) {
+                                HStack(spacing: 6) {
+                                    SportFilterPill(
+                                        title: "All Days",
+                                        count: active.count,
+                                        isSelected: effectiveSelectedDay == nil,
+                                        action: { selectedDay = nil }
+                                    )
+
+                                    ForEach(days, id: \.self) { day in
+                                        SportFilterPill(
+                                            title: dayLabel(for: day, relativeTo: now),
+                                            count: nil,
+                                            isSelected: effectiveSelectedDay == day,
+                                            action: {
+                                                selectedDay = effectiveSelectedDay == day ? nil : day
+                                            }
+                                        )
+                                    }
+                                }
+                                .padding(.horizontal, Theme.screenPadding)
+                                .padding(.top, 2)
+                                .padding(.bottom, 8)
+                            }
+                            .scrollIndicators(.hidden)
+                        }
+                    }
+                    #else
                     if !days.isEmpty {
                         ScrollView(.horizontal) {
                             HStack(spacing: 8) {
@@ -50,11 +112,12 @@ struct ScheduleView: View {
                         }
                         .scrollIndicators(.hidden)
                     }
+                    #endif
 
                     Group {
                         if grouped.isEmpty {
                             if !searchText.isEmpty {
-                                ContentUnavailableView.search
+                                ContentUnavailableView.search(text: searchText)
                             } else {
                                 ContentUnavailableView {
                                     Label("No Upcoming Events", systemImage: "calendar")
@@ -86,18 +149,21 @@ struct ScheduleView: View {
                             }
                             .platformGroupedListStyle()
                             .platformHideScrollBackground()
+                            .platformCompactListTopMargin()
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .background(Theme.canvasBackground)
                 .platformRefreshable {
                     await reloadScheduleFeed()
                 }
+                #if !os(tvOS)
+                .animation(.snappy(duration: 0.2), value: isSearchPresented)
+                #endif
             }
+            #if os(tvOS)
             .navigationTitle("Schedule")
-            #if !os(tvOS)
-            .searchable(text: $searchText, prompt: "Filter schedule")
-            #endif
             .toolbar {
                 if !servers.isEmpty {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -114,7 +180,6 @@ struct ScheduleView: View {
                     }
                 }
 
-                #if os(tvOS)
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Refresh", systemImage: "arrow.clockwise") {
                         Task {
@@ -122,13 +187,26 @@ struct ScheduleView: View {
                         }
                     }
                 }
-                #endif
             }
+            #else
+            .toolbar(.hidden, for: .navigationBar)
+            #endif
             .navigationDestination(for: SportsEvent.self) { event in
                 WatchEventView(initialEvent: event)
             }
         }
     }
+
+    #if !os(tvOS)
+    private func toggleSearch() {
+        if isSearchPresented || !searchText.isEmpty {
+            searchText = ""
+            isSearchPresented = false
+        } else {
+            isSearchPresented = true
+        }
+    }
+    #endif
 
     private func reloadScheduleFeed() async {
         let inputs = serverStore.matchingInputs(modelContext: modelContext)

@@ -7,9 +7,17 @@ struct SportFilterBar: View {
     @Binding var selectedFilter: HomeFeedFilter
     var horizontalPadding: Double = Theme.screenPadding
 
+    private var pillSpacing: Double {
+        #if os(tvOS)
+        8
+        #else
+        6
+        #endif
+    }
+
     var body: some View {
         ScrollView(.horizontal) {
-            HStack(spacing: 8) {
+            HStack(spacing: pillSpacing) {
                 SportFilterPill(
                     title: "Editor's Picks",
                     systemImage: "sparkles",
@@ -22,7 +30,7 @@ struct SportFilterBar: View {
                 #if !os(tvOS)
                 Rectangle()
                     .fill(Theme.editorialRule)
-                    .frame(width: 1, height: 18)
+                    .frame(width: 1, height: 14)
                     .padding(.horizontal, 2)
                 #endif
 
@@ -50,6 +58,8 @@ struct SportFilterBar: View {
             .padding(.vertical, 10)
             #else
             .padding(.horizontal, horizontalPadding)
+            .padding(.top, 2)
+            .padding(.bottom, 8)
             #endif
         }
         .scrollIndicators(.hidden)

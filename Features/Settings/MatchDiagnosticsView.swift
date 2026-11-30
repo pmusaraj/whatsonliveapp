@@ -81,6 +81,7 @@ struct MatchDiagnosticsView: View {
         .background(Theme.canvasBackground)
         .navigationTitle("Match Diagnostics")
         .platformInlineNavigationTitle()
+        .platformVisibleNavigationBar()
         .task {
             recomputeDiagnostics()
         }

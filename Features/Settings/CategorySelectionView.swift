@@ -32,6 +32,7 @@ struct CategorySelectionView: View {
         .platformHideScrollBackground()
         .background(Theme.canvasBackground)
         .navigationTitle("Synced Categories")
+        .platformVisibleNavigationBar()
         .searchable(text: $searchText, prompt: "Filter categories")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

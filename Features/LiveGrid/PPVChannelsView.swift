@@ -155,6 +155,7 @@ struct PPVChannelsView: View {
         .background(Theme.canvasBackground)
         .navigationTitle("PPV & Events")
         .platformInlineNavigationTitle()
+        .platformVisibleNavigationBar()
         #if !os(tvOS)
         .searchable(text: $searchText, prompt: "Search fights, teams, PPV channels")
         #endif

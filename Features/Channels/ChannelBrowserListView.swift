@@ -22,5 +22,6 @@ struct ChannelBrowserListView: View {
         }
         .platformGroupedListStyle()
         .platformHideScrollBackground()
+        .platformCompactListTopMargin()
     }
 }

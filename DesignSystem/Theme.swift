@@ -32,5 +32,9 @@ enum Theme {
     static let pillCornerRadius: Double = 8
     static let gridSpacing: Double = 12
     static let screenPadding: Double = 16
+    static let headerTitleSize: Double = 22
+    static let headerBarMinHeight: Double = 34
+    static let filterPillMinHeight: Double = 28
+    static let listTopContentMargin: Double = 8
     #endif
 }

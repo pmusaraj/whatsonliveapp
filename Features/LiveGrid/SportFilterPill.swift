@@ -61,15 +61,23 @@ struct SportFilterPill: View {
         isSelected ? 0 : 0.75
     }
 
+    private var contentSpacing: Double {
+        #if os(tvOS)
+        6
+        #else
+        5
+        #endif
+    }
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            HStack(spacing: contentSpacing) {
                 if let systemImage {
                     Image(systemName: systemImage)
                         #if os(tvOS)
                         .font(.caption)
                         #else
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         #endif
                 }
 
@@ -78,7 +86,7 @@ struct SportFilterPill: View {
                     .font(.subheadline)
                     .bold(isSelected)
                     #else
-                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
                     #endif
 
                 if let count {
@@ -86,7 +94,7 @@ struct SportFilterPill: View {
                         #if os(tvOS)
                         .font(.caption.monospacedDigit())
                         #else
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                         #endif
                         .foregroundStyle(countForegroundColor)
                 }
@@ -102,12 +110,12 @@ struct SportFilterPill: View {
                     .strokeBorder(borderColor, lineWidth: borderWidth)
             }
             #else
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .frame(minHeight: 34)
-            .background(backgroundColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(minHeight: Theme.filterPillMinHeight)
+            .background(backgroundColor, in: RoundedRectangle(cornerRadius: 8))
             .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: 8)
                     .strokeBorder(borderColor, lineWidth: borderWidth)
             }
             #endif
