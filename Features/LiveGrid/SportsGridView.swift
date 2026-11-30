@@ -58,11 +58,18 @@ struct SportsGridView: View {
                 VStack(spacing: 0) {
                     #if !os(tvOS)
                     EditorialScreenHeader(title: .masthead(hasLiveEvents: allLiveCount > 0)) {
-                        LiveMastheadStats(
-                            liveCount: allLiveCount,
-                            totalCount: allEventsCount,
-                            isWatchableOnly: appStore.watchableOnly
-                        )
+                        if appStore.watchableOnly {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(Theme.statusGreen)
+                                    .frame(width: 4.5, height: 4.5)
+
+                                Text("WATCHABLE")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .tracking(0.9)
+                                    .foregroundStyle(Theme.statusGreen)
+                            }
+                        }
                     } filterBar: {
                         if allEventsCount > 0 {
                             SportFilterBar(

@@ -80,7 +80,7 @@ targets:
         TARGETED_DEVICE_FAMILY: '1,2'
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: '1.0.0'
-        CURRENT_PROJECT_VERSION: '6'
+        CURRENT_PROJECT_VERSION: '7'
   WhatsOnLiveTV:
     type: application
     platform: tvOS
@@ -128,7 +128,7 @@ targets:
         TARGETED_DEVICE_FAMILY: '3'
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: '1.0.0'
-        CURRENT_PROJECT_VERSION: '6'
+        CURRENT_PROJECT_VERSION: '7'
   WhatsOnLiveTests:
     type: bundle.unit-test
     platform: iOS
