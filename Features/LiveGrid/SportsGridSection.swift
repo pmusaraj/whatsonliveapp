@@ -35,21 +35,60 @@ struct SportsGridSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                if showsLiveIndicator {
-                    Circle()
-                        .fill(Theme.liveRed)
-                        .frame(width: 8, height: 8)
-                }
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    if showsLiveIndicator {
+                        #if os(tvOS)
+                        Circle()
+                            .fill(Theme.liveRed)
+                            .frame(width: 10, height: 10)
+                        #else
+                        Circle()
+                            .fill(Theme.liveRed)
+                            .frame(width: 7, height: 7)
+                        #endif
+                    }
 
-                Text(title)
-                    .font(.subheadline)
-                    .bold()
-                    .foregroundStyle(Theme.textSecondary)
+                    Text(title)
+                        #if os(tvOS)
+                        .font(.system(size: 19, weight: .bold))
+                        .tracking(1.8)
+                        #else
+                        .font(.system(size: 12, weight: .bold))
+                        .tracking(1.5)
+                        #endif
+                        .foregroundStyle(showsLiveIndicator ? Theme.liveRed : Theme.editorialInkWarm.opacity(0.84))
+                }
+                .fixedSize()
+
+                Rectangle()
+                    .fill(showsLiveIndicator ? Theme.liveRed.opacity(0.28) : Theme.editorialRuleSubtle)
+                    .frame(height: 0.5)
+                    .frame(maxWidth: .infinity)
 
                 Text(events.count, format: .number)
-                    .font(.caption)
-                    .foregroundStyle(Theme.textTertiary)
+                    #if os(tvOS)
+                    .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    #else
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    #endif
+                    .foregroundStyle(showsLiveIndicator ? Theme.liveRed : Theme.textSecondary)
+                    .background(
+                        showsLiveIndicator ? Theme.liveRed.opacity(0.14) : Theme.surfacePrimary,
+                        in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(
+                                showsLiveIndicator ? Theme.liveRed.opacity(0.32) : Theme.borderHairline,
+                                lineWidth: 0.5
+                            )
+                    }
+                    .fixedSize()
             }
             .padding(.horizontal, Theme.screenPadding)
 

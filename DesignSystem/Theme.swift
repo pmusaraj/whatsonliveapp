@@ -18,6 +18,10 @@ enum Theme {
     static let accentBlue = Color(red: 0.231, green: 0.510, blue: 0.965)
     static let warningAmber = Color(red: 0.918, green: 0.635, blue: 0.208)
 
+    static let editorialInkWarm = Color(red: 0.965, green: 0.961, blue: 0.945)
+    static let editorialRule = Color.white.opacity(0.18)
+    static let editorialRuleSubtle = Color.white.opacity(0.08)
+
     #if os(tvOS)
     static let cardCornerRadius: Double = 18
     static let pillCornerRadius: Double = 10

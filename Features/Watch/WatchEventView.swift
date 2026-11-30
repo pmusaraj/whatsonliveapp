@@ -108,6 +108,7 @@ struct WatchEventView: View {
         #else
         .navigationTitle(currentEvent.competitionLabel)
         .platformInlineNavigationTitle()
+        .toolbar(.visible, for: .navigationBar)
         #endif
         .onAppear {
             #if !os(tvOS)

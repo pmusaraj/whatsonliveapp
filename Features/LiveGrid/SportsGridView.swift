@@ -26,6 +26,12 @@ struct SportsGridView: View {
                     at: now,
                     watchableOnly: appStore.watchableOnly
                 )
+                let allLiveCount = sportsGridStore.liveNowEvents(
+                    at: now,
+                    filter: .all,
+                    watchableOnly: appStore.watchableOnly,
+                    searchText: ""
+                ).count
                 let sportCounts = sportsGridStore.sportFilterCounts(
                     at: now,
                     watchableOnly: appStore.watchableOnly
@@ -50,13 +56,14 @@ struct SportsGridView: View {
                 )
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        if servers.isEmpty {
-                            ConnectServerBannerView {
-                                showingAddServer = true
-                            }
-                            .padding(.horizontal, Theme.screenPadding)
-                        }
+                    VStack(alignment: .leading, spacing: 16) {
+                        #if !os(tvOS)
+                        EditorialDeskHeader(
+                            liveCount: allLiveCount,
+                            totalCount: allEventsCount,
+                            isWatchableOnly: appStore.watchableOnly
+                        )
+                        #endif
 
                         #if os(tvOS)
                         HStack(spacing: 12) {
@@ -86,6 +93,13 @@ struct SportsGridView: View {
                             )
                         }
                         #endif
+
+                        if servers.isEmpty {
+                            ConnectServerBannerView {
+                                showingAddServer = true
+                            }
+                            .padding(.horizontal, Theme.screenPadding)
+                        }
 
                         if sportsGridStore.isLoading && sportsGridStore.events.isEmpty {
                             ProgressView("Loading live sports schedule...")
@@ -189,7 +203,8 @@ struct SportsGridView: View {
                     .padding(.top, 4)
                     .padding(.bottom, 24)
                     #else
-                    .padding(.vertical, 12)
+                    .padding(.top, 6)
+                    .padding(.bottom, 16)
                     #endif
                 }
                 .platformVisibleScrollBackground()
@@ -198,44 +213,7 @@ struct SportsGridView: View {
                     await reloadFeed(force: true)
                 }
             }
-            #if os(tvOS)
             .toolbar(.hidden, for: .navigationBar)
-            #else
-            .navigationTitle("What's On Live")
-            .searchable(text: $searchText, prompt: "Search teams, leagues, channels")
-            .toolbar {
-                if !servers.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        NavigationLink {
-                            PPVChannelsView()
-                        } label: {
-                            Label("PPV", systemImage: "ticket")
-                        }
-                    }
-
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            appStore.watchableOnly.toggle()
-                        } label: {
-                            Label(
-                                "Watchable Only",
-                                systemImage: appStore.watchableOnly ? "checkmark.circle.fill" : "line.3.horizontal.decrease.circle"
-                            )
-                        }
-                        .tint(appStore.watchableOnly ? Theme.statusGreen : Theme.textSecondary)
-                        .accessibilityValue(appStore.watchableOnly ? "On" : "Off")
-                    }
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Refresh", systemImage: "arrow.clockwise") {
-                        Task {
-                            await reloadFeed(force: true)
-                        }
-                    }
-                }
-            }
-            #endif
             .navigationDestination(for: SportsEvent.self) { event in
                 WatchEventView(initialEvent: event)
             }

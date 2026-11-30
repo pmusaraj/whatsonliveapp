@@ -15,8 +15,16 @@ struct SportFilterBar: View {
                     systemImage: "sparkles",
                     count: editorsPicksCount,
                     isSelected: selectedFilter == .editorsPicks,
+                    accent: .editorial,
                     action: { selectedFilter = .editorsPicks }
                 )
+
+                #if !os(tvOS)
+                Rectangle()
+                    .fill(Theme.editorialRule)
+                    .frame(width: 1, height: 18)
+                    .padding(.horizontal, 2)
+                #endif
 
                 SportFilterPill(
                     title: "All",
