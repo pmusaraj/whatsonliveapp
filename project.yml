@@ -1,0 +1,150 @@
+name: WhatsOnLive
+options:
+  bundleIdPrefix: com.musaraj
+  deploymentTarget:
+    iOS: '26.0'
+    tvOS: '26.0'
+packages:
+  MobileVLCKit:
+    url: https://github.com/showbie/MobileVLCKit-SPM.git
+    exactVersion: 3.7.3
+  VLCKitSPM:
+    url: https://github.com/tylerjonesio/vlckit-spm.git
+    exactVersion: 3.6.0
+settings:
+  base:
+    SWIFT_VERSION: '6.0'
+    GENERATE_INFOPLIST_FILE: YES
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+  configs:
+    Release:
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+targets:
+  WhatsOnLive:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - Info-tvOS.plist
+          - Assets-tvOS.xcassets
+          - WhatsOnLive.entitlements
+          - WhatsOnLiveTV.entitlements
+      - DesignSystem
+      - Models
+      - Services
+      - Features
+    entitlements:
+      path: App/WhatsOnLive.entitlements
+      properties:
+        aps-environment: development
+        com.apple.developer.icloud-container-identifiers:
+          - iCloud.com.musaraj.WhatsOnLive
+        com.apple.developer.icloud-services:
+          - CloudKit
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: "What's On Live"
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        LSApplicationCategoryType: public.app-category.sports
+        NSLocalNetworkUsageDescription: "What's On Live uses your local network to connect to self-hosted media servers and cast video to AirPlay devices."
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        UIBackgroundModes:
+          - audio
+    dependencies:
+      - package: MobileVLCKit
+        product: MobileVLCKit
+    postBuildScripts:
+      - name: Prepare Embedded Frameworks for App Store
+        script: '"${SRCROOT}/Scripts/prepare_embedded_frameworks.sh"'
+        basedOnDependencyAnalysis: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.musaraj.WhatsOnLive
+        DEVELOPMENT_TEAM: M4XMDAF939
+        TARGETED_DEVICE_FAMILY: '1,2'
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: '1.0.0'
+        CURRENT_PROJECT_VERSION: '5'
+  WhatsOnLiveTV:
+    type: application
+    platform: tvOS
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+          - Assets.xcassets
+          - WhatsOnLive.entitlements
+          - WhatsOnLiveTV.entitlements
+      - DesignSystem
+      - Models
+      - Services
+      - Features
+    entitlements:
+      path: App/WhatsOnLiveTV.entitlements
+      properties:
+        aps-environment: development
+        com.apple.developer.icloud-container-identifiers:
+          - iCloud.com.musaraj.WhatsOnLive
+        com.apple.developer.icloud-services:
+          - CloudKit
+    info:
+      path: App/Info-tvOS.plist
+      properties:
+        CFBundleDisplayName: "What's On Live"
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        LSApplicationCategoryType: public.app-category.sports
+        NSLocalNetworkUsageDescription: "What's On Live uses your local network to connect to self-hosted media servers and cast video to AirPlay devices."
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    dependencies:
+      - package: VLCKitSPM
+        product: VLCKitSPM
+    postBuildScripts:
+      - name: Prepare Embedded Frameworks for App Store
+        script: '"${SRCROOT}/Scripts/prepare_embedded_frameworks.sh"'
+        basedOnDependencyAnalysis: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.musaraj.WhatsOnLive
+        DEVELOPMENT_TEAM: M4XMDAF939
+        TARGETED_DEVICE_FAMILY: '3'
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: '1.0.0'
+        CURRENT_PROJECT_VERSION: '5'
+  WhatsOnLiveTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+    dependencies:
+      - target: WhatsOnLive
+schemes:
+  WhatsOnLive:
+    build:
+      targets:
+        WhatsOnLive: all
+    test:
+      targets:
+        - WhatsOnLiveTests
+  WhatsOnLiveTV:
+    build:
+      targets:
+        WhatsOnLiveTV: all

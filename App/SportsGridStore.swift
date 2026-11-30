@@ -1,0 +1,253 @@
+import Foundation
+import Observation
+
+@Observable
+@MainActor
+final class SportsGridStore {
+    private let feedClient = HeyWhatsOnClient()
+    private let matcher = EventChannelMatcher()
+
+    var events: [SportsEvent] = []
+    var feedGeneratedAt: Date?
+    var matchedChannelsByEventID: [String: [MatchedChannel]] = [:]
+    var isLoading = false
+    var errorMessage: String?
+    private(set) var isMatchingChannels = false
+    private(set) var hasCompletedInitialMatch = false
+
+    var isResolvingChannels: Bool {
+        isMatchingChannels || !hasCompletedInitialMatch
+    }
+
+    private var baseEditorsPicks: [SportsEvent] = []
+    private var basePremiumEvents: [SportsEvent] = []
+
+    func refreshFeed(
+        forceRefresh: Bool,
+        channels: [LiveChannelSnapshot],
+        serversByID: [UUID: ServerSummary],
+        preferredRegions: [BroadcastRegion],
+        epgProgramsByKey: [String: [EPGProgramSnapshot]] = [:]
+    ) async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        do {
+            async let aliasesTask = feedClient.fetchChannelAliases(forceRefresh: forceRefresh)
+            async let liveSportsTask = feedClient.fetchLiveSportsFeed(forceRefresh: forceRefresh)
+            async let picksOutcome = fetchPicksSafely(forceRefresh: forceRefresh)
+
+            let (aliases, liveSports, picksResult) = await (aliasesTask, liveSportsTask, picksOutcome)
+            if !aliases.isEmpty {
+                NetworkAliasRegistry.installRemoteAliases(aliases)
+            }
+
+            if let liveSports, !liveSports.events.isEmpty {
+                let picks = try? picksResult.get()
+                baseEditorsPicks = picks?.events ?? []
+                basePremiumEvents = liveSports.events
+                feedGeneratedAt = liveSports.generatedAt ?? picks?.generatedAt
+            } else {
+                let result = try picksResult.get()
+                let premium = await feedClient.fetchPremiumSportsEvents(
+                    for: preferredRegions,
+                    forceRefresh: forceRefresh
+                )
+                baseEditorsPicks = result.events
+                basePremiumEvents = premium
+                feedGeneratedAt = result.generatedAt
+            }
+
+            await rematchChannels(
+                channels: channels,
+                serversByID: serversByID,
+                preferredRegions: preferredRegions,
+                epgProgramsByKey: epgProgramsByKey
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func fetchPicksSafely(forceRefresh: Bool) async -> Result<SportsFeedResult, any Error> {
+        do {
+            return .success(try await feedClient.fetchSportsFeed(forceRefresh: forceRefresh))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    func rematchChannels(
+        channels: [LiveChannelSnapshot],
+        serversByID: [UUID: ServerSummary],
+        preferredRegions: [BroadcastRegion],
+        epgProgramsByKey: [String: [EPGProgramSnapshot]] = [:]
+    ) async {
+        isMatchingChannels = true
+        defer { isMatchingChannels = false }
+
+        let now = Date.now
+        let resolvedChannels = channels.map { channel -> LiveChannelSnapshot in
+            guard channel.canonicalNetworkID == nil,
+                  let resolvedID = NetworkAliasRegistry.resolve(
+                      cleanedName: channel.normalizedName,
+                      region: channel.region
+                  ) else {
+                return channel
+            }
+            return LiveChannelSnapshot(
+                id: channel.id,
+                serverID: channel.serverID,
+                streamID: channel.streamID,
+                name: channel.name,
+                normalizedName: channel.normalizedName,
+                canonicalNetworkID: resolvedID,
+                region: channel.region,
+                resolutionTier: channel.resolutionTier,
+                fpsHint: channel.fpsHint,
+                isRaw: channel.isRaw,
+                isBackup: channel.isBackup,
+                isEventChannel: channel.isEventChannel,
+                categoryID: channel.categoryID,
+                categoryName: channel.categoryName,
+                epgChannelID: channel.epgChannelID,
+                iconURL: channel.iconURL,
+                isFavorite: channel.isFavorite,
+                directStreamURL: channel.directStreamURL,
+                streamUserAgent: channel.streamUserAgent
+            )
+        }
+
+        let ppvEvents = XtreamEventExtractor.extractEvents(
+            from: resolvedChannels,
+            epgProgramsByKey: epgProgramsByKey,
+            now: now
+        )
+        let aggregated = SportsEventAggregator.aggregate(
+            editorsPicks: baseEditorsPicks,
+            premiumEvents: basePremiumEvents,
+            ppvEvents: ppvEvents
+        )
+        events = aggregated
+
+        let computed = await matcher.match(
+            events: aggregated,
+            channels: resolvedChannels,
+            serversByID: serversByID,
+            preferredRegions: preferredRegions,
+            epgProgramsByKey: epgProgramsByKey
+        )
+        matchedChannelsByEventID = computed
+        hasCompletedInitialMatch = true
+    }
+
+    func matchedChannels(for eventID: String) -> [MatchedChannel] {
+        matchedChannelsByEventID[eventID] ?? []
+    }
+
+    func editorsPicksCount(at now: Date, watchableOnly: Bool) -> Int {
+        visibleEvents(at: now, filter: .editorsPicks, watchableOnly: watchableOnly, searchText: "").count
+    }
+
+    func allVisibleEventsCount(at now: Date, watchableOnly: Bool) -> Int {
+        visibleEvents(at: now, filter: .all, watchableOnly: watchableOnly, searchText: "").count
+    }
+
+    func sportFilterCounts(at now: Date, watchableOnly: Bool) -> [(sport: String, count: Int)] {
+        let activeEvents = visibleEvents(at: now, filter: .all, watchableOnly: watchableOnly, searchText: "")
+        var counts: [String: Int] = [:]
+        for event in activeEvents {
+            counts[event.sportCategoryLabel, default: 0] += 1
+            if event.isPPV && event.sportCategoryLabel != "PPV" {
+                counts["PPV", default: 0] += 1
+            }
+        }
+        return counts
+            .map { (sport: $0.key, count: $0.value) }
+            .sorted { lhs, rhs in
+                if lhs.count != rhs.count {
+                    return lhs.count > rhs.count
+                }
+                return lhs.sport < rhs.sport
+            }
+    }
+
+    func liveNowEvents(
+        at now: Date,
+        filter: HomeFeedFilter,
+        watchableOnly: Bool,
+        searchText: String
+    ) -> [SportsEvent] {
+        visibleEvents(at: now, filter: filter, watchableOnly: watchableOnly, searchText: searchText)
+            .filter { $0.isLive(at: now) }
+    }
+
+    func startingSoonEvents(
+        at now: Date,
+        filter: HomeFeedFilter,
+        watchableOnly: Bool,
+        searchText: String
+    ) -> [SportsEvent] {
+        visibleEvents(at: now, filter: filter, watchableOnly: watchableOnly, searchText: searchText)
+            .filter { $0.isStartingSoon(at: now, withinHours: 3) }
+    }
+
+    func laterEvents(
+        at now: Date,
+        filter: HomeFeedFilter,
+        watchableOnly: Bool,
+        searchText: String
+    ) -> [SportsEvent] {
+        visibleEvents(at: now, filter: filter, watchableOnly: watchableOnly, searchText: searchText)
+            .filter { !$0.isLive(at: now) && !$0.isStartingSoon(at: now, withinHours: 3) && $0.isUpcoming(at: now) }
+    }
+
+    func otherLiveEvents(excluding eventID: String, at now: Date) -> [SportsEvent] {
+        events.filter { $0.id != eventID && $0.isLive(at: now) }
+    }
+
+    private func visibleEvents(
+        at now: Date,
+        filter: HomeFeedFilter,
+        watchableOnly: Bool,
+        searchText: String
+    ) -> [SportsEvent] {
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return events.filter { event in
+            guard event.endAt > now else { return false }
+
+            switch filter {
+            case .editorsPicks:
+                if trimmedQuery.isEmpty && !event.isEditorsPick {
+                    return false
+                }
+            case .all:
+                break
+            case .sport(let sportFilter):
+                if sportFilter == "PPV" {
+                    guard event.isPPV || event.sportCategoryLabel == "PPV" else { return false }
+                } else {
+                    guard event.sportCategoryLabel == sportFilter else { return false }
+                }
+            }
+
+            if watchableOnly && matchedChannels(for: event.id).isEmpty {
+                return false
+            }
+
+            if !trimmedQuery.isEmpty {
+                let titleHit = event.title.localizedStandardContains(trimmedQuery)
+                let compHit = event.competition?.localizedStandardContains(trimmedQuery) ?? false
+                let sportHit = event.sportType?.localizedStandardContains(trimmedQuery) ?? false
+                let broadcastHit = event.broadcasts.contains { $0.channelName.localizedStandardContains(trimmedQuery) }
+                guard titleHit || compHit || sportHit || broadcastHit else {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+}
