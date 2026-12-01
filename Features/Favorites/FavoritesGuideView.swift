@@ -11,11 +11,11 @@ struct FavoritesGuideView: View {
 
     @Query(sort: \XtreamServer.createdAt) private var servers: [XtreamServer]
 
+    var onOpenChannel: ((String) -> Void)? = nil
+
     @State private var viewModel = FavoritesGuideViewModel()
     #if os(tvOS)
     @State private var tvSession: TVChannelSession?
-    #else
-    @State private var playingChannel: LiveChannel?
     #endif
     @State private var inspectedChannel: LiveChannel?
     @State private var selectedProgram: GuideProgram?
@@ -40,8 +40,40 @@ struct FavoritesGuideView: View {
     }
 
     var body: some View {
+        #if os(tvOS)
         NavigationStack {
-            VStack(spacing: 0) {
+            guideRootContent
+                .navigationTitle("Favorites Guide")
+                .toolbar {
+                    if !servers.isEmpty && !viewModel.rows.isEmpty {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button(action: refreshFavoritesGuide) {
+                                if viewModel.isRefreshingEPG {
+                                    ProgressView()
+                                        .platformSmallControlSize()
+                                } else {
+                                    Label("Refresh Guide", systemImage: "arrow.clockwise")
+                                }
+                            }
+                            .disabled(viewModel.isRefreshingEPG)
+                        }
+                    }
+                }
+                .fullScreenCover(item: $tvSession) { session in
+                    TVDirectChannelPlayerView(
+                        session: session,
+                        serversByID: serversByID.mapValues { $0.toSummary() },
+                        onDismiss: { tvSession = nil }
+                    )
+                }
+        }
+        #else
+        guideRootContent
+        #endif
+    }
+
+    private var guideRootContent: some View {
+        VStack(spacing: 0) {
                 #if !os(tvOS)
                 EditorialScreenHeader(title: "Favorites") {
                     if !servers.isEmpty && !viewModel.rows.isEmpty {
@@ -168,26 +200,6 @@ struct FavoritesGuideView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(Theme.canvasBackground)
-            #if os(tvOS)
-            .navigationTitle("Favorites Guide")
-            .toolbar {
-                if !servers.isEmpty && !viewModel.rows.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button(action: refreshFavoritesGuide) {
-                            if viewModel.isRefreshingEPG {
-                                ProgressView()
-                                    .platformSmallControlSize()
-                            } else {
-                                Label("Refresh Guide", systemImage: "arrow.clockwise")
-                            }
-                        }
-                        .disabled(viewModel.isRefreshingEPG)
-                    }
-                }
-            }
-            #else
-            .toolbar(.hidden, for: .navigationBar)
-            #endif
             .task(id: reloadTrigger) {
                 await viewModel.loadFavorites(
                     from: modelContext,
@@ -208,21 +220,6 @@ struct FavoritesGuideView: View {
                     )
                 }
             }
-            #if os(tvOS)
-            .fullScreenCover(item: $tvSession) { session in
-                TVDirectChannelPlayerView(
-                    session: session,
-                    serversByID: serversByID.mapValues { $0.toSummary() },
-                    onDismiss: { tvSession = nil }
-                )
-            }
-            #else
-            .sheet(item: $playingChannel) { channel in
-                if let server = serversByID[channel.serverID] {
-                    WatchChannelSheet(channel: channel, server: server)
-                }
-            }
-            #endif
             .sheet(item: $inspectedChannel) { channel in
                 ChannelInspectorSheet(
                     channel: channel,
@@ -235,12 +232,12 @@ struct FavoritesGuideView: View {
                         program: program,
                         channel: row.channel,
                         onWatchNow: {
+                            selectedProgram = nil
                             playChannel(id: row.id)
                         }
                     )
                 }
             }
-        }
     }
 
     private func cornerHeader(metrics: GuideTimelineMetrics, now: Date) -> some View {
@@ -282,7 +279,7 @@ struct FavoritesGuideView: View {
             serversByID: serversByID
         )
         #else
-        playingChannel = fetchChannel(id: channelID)
+        onOpenChannel?(channelID)
         #endif
     }
 

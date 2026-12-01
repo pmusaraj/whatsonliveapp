@@ -16,8 +16,45 @@ struct ScheduleView: View {
     #endif
 
     var body: some View {
+        #if os(tvOS)
         NavigationStack {
-            TimelineView(.everyMinute) { context in
+            scheduleContent
+                .navigationTitle("Schedule")
+                .toolbar {
+                    if !servers.isEmpty {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button {
+                                appStore.watchableOnly.toggle()
+                            } label: {
+                                Label(
+                                    "Watchable Only",
+                                    systemImage: appStore.watchableOnly ? "checkmark.circle.fill" : "line.3.horizontal.decrease.circle"
+                                )
+                            }
+                            .tint(appStore.watchableOnly ? Theme.statusGreen : Theme.textSecondary)
+                            .accessibilityValue(appStore.watchableOnly ? "On" : "Off")
+                        }
+                    }
+
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Refresh", systemImage: "arrow.clockwise") {
+                            Task {
+                                await reloadScheduleFeed()
+                            }
+                        }
+                    }
+                }
+                .navigationDestination(for: SportsEvent.self) { event in
+                    WatchEventView(initialEvent: event)
+                }
+        }
+        #else
+        scheduleContent
+        #endif
+    }
+
+    private var scheduleContent: some View {
+        TimelineView(.everyMinute) { context in
                 let now = context.date
                 let active = activeEvents(at: now)
                 let days = availableDays(from: active)
@@ -162,39 +199,6 @@ struct ScheduleView: View {
                 .animation(.snappy(duration: 0.2), value: isSearchPresented)
                 #endif
             }
-            #if os(tvOS)
-            .navigationTitle("Schedule")
-            .toolbar {
-                if !servers.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            appStore.watchableOnly.toggle()
-                        } label: {
-                            Label(
-                                "Watchable Only",
-                                systemImage: appStore.watchableOnly ? "checkmark.circle.fill" : "line.3.horizontal.decrease.circle"
-                            )
-                        }
-                        .tint(appStore.watchableOnly ? Theme.statusGreen : Theme.textSecondary)
-                        .accessibilityValue(appStore.watchableOnly ? "On" : "Off")
-                    }
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Refresh", systemImage: "arrow.clockwise") {
-                        Task {
-                            await reloadScheduleFeed()
-                        }
-                    }
-                }
-            }
-            #else
-            .toolbar(.hidden, for: .navigationBar)
-            #endif
-            .navigationDestination(for: SportsEvent.self) { event in
-                WatchEventView(initialEvent: event)
-            }
-        }
     }
 
     #if !os(tvOS)

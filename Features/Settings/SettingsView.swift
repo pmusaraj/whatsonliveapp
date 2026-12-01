@@ -28,11 +28,40 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        #if os(tvOS)
+        NavigationStack {
+            settingsContent
+                .navigationTitle("Settings")
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Add Server", systemImage: "plus") {
+                            showingAddServer = true
+                        }
+                    }
+                }
+                .navigationDestination(for: SettingsRoute.self) { route in
+                    switch route {
+                    case .preferredRegions:
+                        PreferredRegionsView()
+                    case .serverDetail(let serverID):
+                        ServerDetailView(serverID: serverID)
+                    case .categories(let serverID):
+                        CategorySelectionView(serverID: serverID)
+                    case .diagnostics:
+                        MatchDiagnosticsView()
+                    }
+                }
+        }
+        #else
+        settingsContent
+        #endif
+    }
+
+    private var settingsContent: some View {
         @Bindable var bindableAppStore = appStore
         @Bindable var bindableCloudSyncStore = cloudSyncStore
 
-        NavigationStack {
-            VStack(spacing: 0) {
+        return VStack(spacing: 0) {
                 #if !os(tvOS)
                 EditorialScreenHeader(title: "Settings") {
                     EditorialHeaderIconButton(
@@ -220,30 +249,6 @@ struct SettingsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(Theme.canvasBackground)
-            #if os(tvOS)
-            .navigationTitle("Settings")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Add Server", systemImage: "plus") {
-                        showingAddServer = true
-                    }
-                }
-            }
-            #else
-            .toolbar(.hidden, for: .navigationBar)
-            #endif
-            .navigationDestination(for: SettingsRoute.self) { route in
-                switch route {
-                case .preferredRegions:
-                    PreferredRegionsView()
-                case .serverDetail(let serverID):
-                    ServerDetailView(serverID: serverID)
-                case .categories(let serverID):
-                    CategorySelectionView(serverID: serverID)
-                case .diagnostics:
-                    MatchDiagnosticsView()
-                }
-            }
             .sheet(isPresented: $showingAddServer) {
                 AddXtreamServerView(editingServer: nil)
             }
@@ -254,7 +259,6 @@ struct SettingsView: View {
             } message: {
                 Text(syncError ?? "")
             }
-        }
     }
 
     private func refreshServerCounts() {

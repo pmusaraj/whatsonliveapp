@@ -22,8 +22,35 @@ struct ChannelsBrowserView: View {
         Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
     }
 
+    private var shouldLoadCatalog: Bool {
+        #if os(tvOS)
+        true
+        #else
+        switch appStore.selectedTab {
+        case .favorites, .channels, .settings:
+            true
+        default:
+            false
+        }
+        #endif
+    }
+
+    private var catalogLoadTrigger: String {
+        "\(serverStore.catalogRevision)|\(shouldLoadCatalog)"
+    }
+
     var body: some View {
+        #if os(tvOS)
         NavigationStack {
+            browserContent
+                .toolbar(.hidden, for: .navigationBar)
+        }
+        #else
+        browserContent
+        #endif
+    }
+
+    private var browserContent: some View {
             VStack(spacing: 0) {
                 #if !os(tvOS)
                 EditorialScreenHeader(title: "Channels") {
@@ -199,8 +226,8 @@ struct ChannelsBrowserView: View {
             #if !os(tvOS)
             .animation(.snappy(duration: 0.2), value: isSearchPresented)
             #endif
-            .toolbar(.hidden, for: .navigationBar)
-            .task(id: serverStore.catalogRevision) {
+            .task(id: catalogLoadTrigger) {
+                guard shouldLoadCatalog else { return }
                 viewModel.loadIfNeeded(
                     from: modelContext,
                     catalogRevision: serverStore.catalogRevision,
@@ -246,7 +273,6 @@ struct ChannelsBrowserView: View {
                     serverName: serversByID[channel.serverID]?.name ?? "Xtream Server"
                 )
             }
-        }
     }
 
     private func fetchChannel(id channelID: String) -> LiveChannel? {

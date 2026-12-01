@@ -13,10 +13,29 @@ struct SportsGridView: View {
     @State private var showingAddServer = false
 
     var body: some View {
+        #if os(tvOS)
+        NavigationStack {
+            gridContent
+                .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(for: SportsEvent.self) { event in
+                    WatchEventView(initialEvent: event)
+                }
+        }
+        .sheet(isPresented: $showingAddServer) {
+            AddXtreamServerView(editingServer: nil)
+        }
+        #else
+        gridContent
+            .sheet(isPresented: $showingAddServer) {
+                AddXtreamServerView(editingServer: nil)
+            }
+        #endif
+    }
+
+    private var gridContent: some View {
         @Bindable var bindableAppStore = appStore
 
-        NavigationStack {
-            TimelineView(.everyMinute) { context in
+        return TimelineView(.everyMinute) { context in
                 let now = context.date
                 let editorsPicksCount = sportsGridStore.editorsPicksCount(
                     at: now,
@@ -225,14 +244,6 @@ struct SportsGridView: View {
                 }
                 .background(Theme.canvasBackground)
             }
-            .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: SportsEvent.self) { event in
-                WatchEventView(initialEvent: event)
-            }
-            .sheet(isPresented: $showingAddServer) {
-                AddXtreamServerView(editingServer: nil)
-            }
-        }
     }
 
     #if os(tvOS)
