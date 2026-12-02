@@ -73,10 +73,12 @@ struct ChannelsBrowserView: View {
                         }
 
                         ChannelFilterBar(
+                            serverOptions: viewModel.serverOptions,
+                            selectedServerID: viewModel.selectedServerID,
                             scope: viewModel.scope,
                             visibleCount: viewModel.visibleCount,
-                            favoritesCount: viewModel.favoritesCount,
                             categoryOptions: viewModel.categoryOptions,
+                            onSelectServer: viewModel.updateServer,
                             onSelectScope: viewModel.updateScope
                         )
                     }
@@ -98,85 +100,16 @@ struct ChannelsBrowserView: View {
                     } else {
                         VStack(spacing: 10) {
                             #if os(tvOS)
-                            HStack(spacing: 12) {
-                                Menu {
-                                    Button {
-                                        viewModel.updateScope(.all)
-                                    } label: {
-                                        filterMenuRow(
-                                            "All Channels (\(viewModel.visibleCount))",
-                                            isSelected: viewModel.scope == .all
-                                        )
-                                    }
-
-                                    Button {
-                                        viewModel.updateScope(.favorites)
-                                    } label: {
-                                        filterMenuRow(
-                                            "Favorites (\(viewModel.favoritesCount))",
-                                            isSelected: viewModel.scope == .favorites
-                                        )
-                                    }
-
-                                    if !viewModel.categoryOptions.isEmpty {
-                                        Divider()
-
-                                        ForEach(viewModel.categoryOptions) { category in
-                                            Button {
-                                                viewModel.updateScope(.category(category.id))
-                                            } label: {
-                                                filterMenuRow(
-                                                    "\(category.displayName) (\(category.count))",
-                                                    isSelected: viewModel.scope == .category(category.id)
-                                                )
-                                            }
-                                        }
-                                    }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: viewModel.scope == .favorites ? "star.fill" : "line.3.horizontal.decrease.circle")
-                                            .foregroundStyle(viewModel.scope == .favorites ? Theme.warningAmber : Theme.accentBlue)
-
-                                        Text(viewModel.currentFilterLabel)
-                                            .font(.subheadline)
-                                            .bold()
-                                            .foregroundStyle(Theme.textPrimary)
-                                            .lineLimit(1)
-
-                                        Spacer(minLength: 8)
-
-                                        Image(systemName: "chevron.up.chevron.down")
-                                            .font(.caption)
-                                            .foregroundStyle(Theme.textSecondary)
-                                    }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 11)
-                                    .background(Theme.surfacePrimary, in: .rect(cornerRadius: 12))
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: 12)
-                                            .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
-                                    }
-                                }
-
-                                Button {
-                                    appStore.selectedTab = .search
-                                } label: {
-                                    Label("Search", systemImage: "magnifyingglass")
-                                        .font(.subheadline)
-                                        .foregroundStyle(Theme.textPrimary)
-                                        .padding(.horizontal, 18)
-                                        .padding(.vertical, 10)
-                                        .frame(minHeight: 48)
-                                        .background(Theme.surfacePrimary, in: Capsule())
-                                        .overlay {
-                                            Capsule()
-                                                .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
-                                        }
-                                }
-                                .buttonStyle(TVPillFocusButtonStyle())
-                            }
-                            .padding(.horizontal, Theme.screenPadding)
-                            .padding(.top, 6)
+                            TVChannelsFilterBar(
+                                serverOptions: viewModel.serverOptions,
+                                selectedServerID: viewModel.selectedServerID,
+                                scope: viewModel.scope,
+                                visibleCount: viewModel.visibleCount,
+                                categoryOptions: viewModel.categoryOptions,
+                                onSelectServer: viewModel.updateServer,
+                                onSelectScope: viewModel.updateScope,
+                                onOpenSearch: { appStore.selectedTab = .search }
+                            )
                             #endif
 
                             if viewModel.displayedItems.isEmpty {
@@ -197,7 +130,7 @@ struct ChannelsBrowserView: View {
                                         tvSession = TVChannelSession.build(
                                             initialChannelID: item.id,
                                             orderedChannelIDs: viewModel.filteredItems.map(\.id),
-                                            contextTitle: viewModel.currentFilterLabel,
+                                            contextTitle: viewModel.playbackContextTitle,
                                             modelContext: modelContext,
                                             serversByID: serversByID
                                         )
@@ -290,17 +223,6 @@ struct ChannelsBrowserView: View {
             isSearchPresented = false
         } else {
             isSearchPresented = true
-        }
-    }
-    #endif
-
-    #if os(tvOS)
-    @ViewBuilder
-    private func filterMenuRow(_ title: String, isSelected: Bool) -> some View {
-        if isSelected {
-            Label(title, systemImage: "checkmark")
-        } else {
-            Text(title)
         }
     }
     #endif
