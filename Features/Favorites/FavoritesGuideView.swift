@@ -2,7 +2,6 @@ import SwiftData
 import SwiftUI
 
 struct FavoritesGuideView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.modelContext) private var modelContext
     @Environment(AppStore.self) private var appStore
@@ -19,9 +18,6 @@ struct FavoritesGuideView: View {
     #endif
     @State private var inspectedChannel: LiveChannel?
     @State private var selectedProgram: GuideProgram?
-    #if !os(tvOS)
-    @State private var scrollToNowTrigger = 0
-    #endif
 
     private var usesRegularWidthMetrics: Bool {
         #if os(tvOS)
@@ -43,22 +39,7 @@ struct FavoritesGuideView: View {
         #if os(tvOS)
         NavigationStack {
             guideRootContent
-                .navigationTitle("Favorites Guide")
-                .toolbar {
-                    if !servers.isEmpty && !viewModel.rows.isEmpty {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button(action: refreshFavoritesGuide) {
-                                if viewModel.isRefreshingEPG {
-                                    ProgressView()
-                                        .platformSmallControlSize()
-                                } else {
-                                    Label("Refresh Guide", systemImage: "arrow.clockwise")
-                                }
-                            }
-                            .disabled(viewModel.isRefreshingEPG)
-                        }
-                    }
-                }
+                .toolbar(.hidden, for: .navigationBar)
                 .fullScreenCover(item: $tvSession) { session in
                     TVDirectChannelPlayerView(
                         session: session,
@@ -73,133 +54,96 @@ struct FavoritesGuideView: View {
     }
 
     private var guideRootContent: some View {
-        VStack(spacing: 0) {
-                #if !os(tvOS)
-                EditorialScreenHeader(title: "Favorites") {
-                    if !servers.isEmpty && !viewModel.rows.isEmpty {
-                        HStack(spacing: 8) {
-                            EditorialHeaderPillButton(title: "Now") {
-                                scrollToNowTrigger += 1
-                            }
-
-                            EditorialHeaderIconButton(
-                                title: "Refresh Guide",
-                                systemImage: "arrow.clockwise",
-                                isLoading: viewModel.isRefreshingEPG,
-                                isDisabled: viewModel.isRefreshingEPG,
-                                action: refreshFavoritesGuide
-                            )
-                        }
+        Group {
+            if servers.isEmpty {
+                ContentUnavailableView {
+                    Label("No Xtream Servers", systemImage: "tv")
+                } description: {
+                    Text("Add an Xtream server in Settings to star favorite channels.")
+                } actions: {
+                    Button("Go to Settings") {
+                        appStore.selectedTab = .settings
                     }
+                    .buttonStyle(.borderedProminent)
                 }
-                #endif
+            } else if viewModel.rows.isEmpty {
+                ContentUnavailableView {
+                    Label("No Favorite Channels", systemImage: "star")
+                } description: {
+                    Text("Star channels from Live games or the Channels tab to build your personal TV Guide.")
+                } actions: {
+                    Button("Browse Channels") {
+                        appStore.selectedTab = .channels
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else {
+                TimelineView(.everyMinute) { context in
+                    let now = context.date
+                    let metrics = GuideTimelineMetrics(
+                        referenceDate: now,
+                        isRegularWidth: usesRegularWidthMetrics
+                    )
 
-                Group {
-                    if servers.isEmpty {
-                        ContentUnavailableView {
-                            Label("No Xtream Servers", systemImage: "tv")
-                        } description: {
-                            Text("Add an Xtream server in Settings to star favorite channels.")
-                        } actions: {
-                            Button("Go to Settings") {
-                                appStore.selectedTab = .settings
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    } else if viewModel.rows.isEmpty {
-                        ContentUnavailableView {
-                            Label("No Favorite Channels", systemImage: "star")
-                        } description: {
-                            Text("Star channels from Live games or the Channels tab to build your personal TV Guide.")
-                        } actions: {
-                            Button("Browse Channels") {
-                                appStore.selectedTab = .channels
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    } else {
-                        TimelineView(.everyMinute) { context in
-                            let now = context.date
-                            let metrics = GuideTimelineMetrics(
-                                referenceDate: now,
-                                isRegularWidth: usesRegularWidthMetrics
-                            )
-
-                            ScrollViewReader { scrollProxy in
-                                ScrollView(.vertical) {
-                                    HStack(alignment: .top, spacing: 0) {
-                                        LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                                            Section {
-                                                ForEach(viewModel.rows) { row in
-                                                    FavoriteGuideChannelCell(
-                                                        row: row,
-                                                        metrics: metrics,
-                                                        onPlay: {
-                                                            playChannel(id: row.id)
-                                                        },
-                                                        onInspect: {
-                                                            inspectedChannel = fetchChannel(id: row.id)
-                                                        },
-                                                        onRemoveFavorite: {
-                                                            serverStore.toggleFavorite(channelID: row.id, modelContext: modelContext)
-                                                        }
-                                                    )
-                                                }
-                                            } header: {
-                                                cornerHeader(metrics: metrics, now: now)
+                    ScrollView(.vertical) {
+                        HStack(alignment: .top, spacing: 0) {
+                            LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                                Section {
+                                    ForEach(viewModel.rows) { row in
+                                        FavoriteGuideChannelCell(
+                                            row: row,
+                                            metrics: metrics,
+                                            onPlay: {
+                                                playChannel(id: row.id)
+                                            },
+                                            onInspect: {
+                                                inspectedChannel = fetchChannel(id: row.id)
+                                            },
+                                            onRemoveFavorite: {
+                                                serverStore.toggleFavorite(channelID: row.id, modelContext: modelContext)
                                             }
-                                        }
-                                        .frame(width: metrics.channelColumnWidth)
+                                        )
+                                    }
+                                } header: {
+                                    cornerHeader(metrics: metrics, now: now)
+                                }
+                            }
+                            .frame(width: metrics.channelColumnWidth)
 
-                                        ScrollView(.horizontal) {
-                                            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                                                Section {
-                                                    ForEach(viewModel.rows) { row in
-                                                        FavoriteGuideTimelineRow(
-                                                            row: row,
-                                                            metrics: metrics,
-                                                            now: now,
-                                                            onSelectProgram: { program in
-                                                                if program.isLive(at: now) {
-                                                                    playChannel(id: row.id)
-                                                                } else {
-                                                                    selectedProgram = program
-                                                                }
-                                                            },
-                                                            onPlayChannel: {
-                                                                playChannel(id: row.id)
-                                                            }
-                                                        )
+                            ScrollView(.horizontal) {
+                                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                                    Section {
+                                        ForEach(viewModel.rows) { row in
+                                            FavoriteGuideTimelineRow(
+                                                row: row,
+                                                metrics: metrics,
+                                                now: now,
+                                                onSelectProgram: { program in
+                                                    if program.isLive(at: now) {
+                                                        playChannel(id: row.id)
+                                                    } else {
+                                                        selectedProgram = program
                                                     }
-                                                } header: {
-                                                    GuideTimeRulerHeader(metrics: metrics, now: now)
+                                                },
+                                                onPlayChannel: {
+                                                    playChannel(id: row.id)
                                                 }
-                                            }
-                                            .frame(width: metrics.totalWidth)
+                                            )
                                         }
-                                        .scrollIndicators(.hidden)
+                                    } header: {
+                                        GuideTimeRulerHeader(metrics: metrics, now: now)
                                     }
                                 }
-                                #if os(tvOS)
-                                .toolbar {
-                                    ToolbarItem(placement: .topBarLeading) {
-                                        Button("Now") {
-                                            scrollToNow(using: scrollProxy)
-                                        }
-                                    }
-                                }
-                                #else
-                                .onChange(of: scrollToNowTrigger) {
-                                    scrollToNow(using: scrollProxy)
-                                }
-                                #endif
+                                .frame(width: metrics.totalWidth)
                             }
+                            .scrollIndicators(.hidden)
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background(Theme.canvasBackground)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.canvasBackground)
             .task(id: reloadTrigger) {
                 await reloadFavorites(forceRefreshEPG: false)
             }
@@ -279,12 +223,6 @@ struct FavoritesGuideView: View {
         return try? modelContext.fetch(descriptor).first
     }
 
-    private func refreshFavoritesGuide() {
-        Task {
-            await reloadFavorites(forceRefreshEPG: true)
-        }
-    }
-
     private func reloadFavorites(forceRefreshEPG: Bool) async {
         await viewModel.loadFavorites(
             from: modelContext,
@@ -298,15 +236,5 @@ struct FavoritesGuideView: View {
                 await sportsGridStore.loadChannelSchedules(for: regions, forceRefresh: force)
             }
         )
-    }
-
-    private func scrollToNow(using scrollProxy: ScrollViewProxy) {
-        if reduceMotion {
-            scrollProxy.scrollTo("guide-now-anchor", anchor: .leading)
-        } else {
-            withAnimation(.snappy(duration: 0.25)) {
-                scrollProxy.scrollTo("guide-now-anchor", anchor: .leading)
-            }
-        }
     }
 }

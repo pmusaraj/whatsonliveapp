@@ -32,37 +32,23 @@ struct FavoriteGuideTimelineRow: View {
 
             if blocks.isEmpty {
                 let startX = min(max(metrics.xOffset(for: now) - 4, 0), max(metrics.totalWidth - metrics.slotWidth * 2, 0))
-                let fallbackWidth = min(metrics.slotWidth * 6, max(metrics.totalWidth - startX, metrics.slotWidth * 2))
+                let fallbackWidth = min(metrics.slotWidth * 4, max(metrics.totalWidth - startX, metrics.slotWidth * 2))
 
                 Button(action: onPlayChannel) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("Live Broadcast", systemImage: "play.circle.fill")
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(1)
-
-                        #if os(tvOS)
-                        Text("Select to watch \(row.channel.name)")
-                            .font(.caption2)
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(1)
-                        #else
-                        Text("Tap to watch \(row.channel.name)")
-                            .font(.caption2)
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(1)
-                        #endif
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .frame(width: max(fallbackWidth - 4, 48), height: metrics.rowHeight - 8, alignment: .leading)
-                    .background(Theme.surfacePrimary, in: .rect(cornerRadius: 8))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
-                    }
+                    Text("No data")
+                        .font(.caption)
+                        .fontWeight(.regular)
+                        .foregroundStyle(Theme.textTertiary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .frame(width: max(fallbackWidth - 4, 48), height: metrics.rowHeight - 8, alignment: .leading)
+                        .background(Theme.surfacePrimary.opacity(0.6), in: .rect(cornerRadius: 8))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
+                        }
                 }
+                .accessibilityLabel("Watch \(row.channel.name)")
                 .buttonStyle(CardPressButtonStyle(focusedScale: 1.015, cornerRadius: 8))
                 .offset(x: startX + 2)
             } else {
