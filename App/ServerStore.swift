@@ -381,6 +381,12 @@ final class ServerStore {
         let existingChannels = try modelContext.fetch(existingChannelsDescriptor)
         let syncedFavorites = pendingSyncedFavoriteStreamIDs.removeValue(forKey: serverID) ?? []
         let favoriteStreamIDs = Set(existingChannels.filter(\.isFavorite).map(\.streamID)).union(syncedFavorites)
+        let resolvedEPGIDByStreamID: [Int: String] = Dictionary(
+            existingChannels.compactMap { channel in
+                channel.resolvedEPGChannelID.isEmpty ? nil : (channel.streamID, channel.resolvedEPGChannelID)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
         for channel in existingChannels {
             modelContext.delete(channel)
         }
@@ -412,7 +418,8 @@ final class ServerStore {
                 iconURL: item.iconURL,
                 isFavorite: favoriteStreamIDs.contains(item.streamID),
                 directStreamURL: item.directStreamURL,
-                streamUserAgent: item.streamUserAgent
+                streamUserAgent: item.streamUserAgent,
+                resolvedEPGChannelID: resolvedEPGIDByStreamID[item.streamID] ?? ""
             )
             modelContext.insert(channel)
         }
@@ -534,21 +541,45 @@ final class ServerStore {
         )) ?? []
         let enabledCategoryIDs = Set(categories.filter(\.isEnabled).map(\.categoryID))
 
-        var channelDescriptor = FetchDescriptor<LiveChannel>(
+        let channelDescriptor = FetchDescriptor<LiveChannel>(
             predicate: #Predicate { $0.serverID == serverID }
         )
-        channelDescriptor.propertiesToFetch = [\.epgChannelID, \.categoryID, \.isFavorite]
         let serverChannels = (try? modelContext.fetch(channelDescriptor)) ?? []
 
         var allowedChannelIDs = Set<String>()
+        var channelTargets: [XMLTVChannelTarget] = []
         for channel in serverChannels {
+            let isEligible = categories.isEmpty || channel.isFavorite || enabledCategoryIDs.contains(channel.categoryID)
+            guard isEligible else { continue }
+
             let stripped = HeyWhatsOnClient.stripProviderPrefix(from: channel.epgChannelID)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
-            guard !stripped.isEmpty else { continue }
-            if categories.isEmpty || channel.isFavorite || enabledCategoryIDs.contains(channel.categoryID) {
+            if !stripped.isEmpty {
                 allowedChannelIDs.insert(stripped)
             }
+
+            let aliasID = NetworkAliasRegistry.resolveXMLTVChannelID(
+                cleanedName: channel.normalizedName,
+                region: channel.region
+            )
+            if let aliasID, !aliasID.isEmpty {
+                allowedChannelIDs.insert(aliasID)
+            }
+
+            channelTargets.append(
+                XMLTVChannelTarget(
+                    channelID: channel.id,
+                    normalizedName: channel.normalizedName,
+                    canonicalNetworkID: channel.canonicalNetworkID ?? NetworkAliasRegistry.resolve(
+                        cleanedName: channel.normalizedName,
+                        region: channel.region
+                    ),
+                    region: channel.region,
+                    strippedEPGID: stripped,
+                    aliasXMLTVID: aliasID
+                )
+            )
         }
 
         epgSyncingServerIDs.insert(serverID)
@@ -561,10 +592,11 @@ final class ServerStore {
             let now = Date.now
             let windowStart = now.addingTimeInterval(-3600)
             let windowEnd = now.addingTimeInterval(36 * 3600)
-            let snapshots = try await xmltvParser.parse(
+            let parseResult = try await xmltvParser.parseWithMatching(
                 fileURL: tempFileURL,
                 serverID: serverID,
                 allowedChannelIDs: allowedChannelIDs,
+                channelTargets: channelTargets,
                 windowStart: windowStart,
                 windowEnd: windowEnd,
                 offsetMinutes: offsetMinutes
@@ -579,7 +611,7 @@ final class ServerStore {
                 }
             }
 
-            for snapshot in snapshots {
+            for snapshot in parseResult.programs {
                 let record = EPGProgram(
                     id: snapshot.id,
                     serverID: snapshot.serverID,
@@ -593,11 +625,15 @@ final class ServerStore {
                 modelContext.insert(record)
             }
 
+            for channel in serverChannels {
+                channel.resolvedEPGChannelID = parseResult.matchedEPGIDByChannelID[channel.id] ?? ""
+            }
+
             server.lastEPGSyncedAt = .now
             try modelContext.save()
             epgRevision += 1
             matchingRevision += 1
-            return snapshots.count
+            return parseResult.programs.count
         } catch {
             lastErrorMessage = error.localizedDescription
             throw error

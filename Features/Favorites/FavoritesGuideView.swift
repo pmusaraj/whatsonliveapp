@@ -36,7 +36,7 @@ struct FavoritesGuideView: View {
     }
 
     private var reloadTrigger: String {
-        "\(serverStore.catalogRevision)|\(serverStore.favoritesRevision)|\(servers.count)"
+        "\(serverStore.catalogRevision)|\(serverStore.epgRevision)|\(serverStore.favoritesRevision)|\(servers.count)"
     }
 
     var body: some View {
@@ -201,23 +201,11 @@ struct FavoritesGuideView: View {
             }
             .background(Theme.canvasBackground)
             .task(id: reloadTrigger) {
-                await viewModel.loadFavorites(
-                    from: modelContext,
-                    sportsEvents: sportsGridStore.events,
-                    matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
-                    now: .now,
-                    forceRefreshEPG: false
-                )
+                await reloadFavorites(forceRefreshEPG: false)
             }
             .onChange(of: sportsGridStore.matchedChannelsByEventID) {
                 Task {
-                    await viewModel.loadFavorites(
-                        from: modelContext,
-                        sportsEvents: sportsGridStore.events,
-                        matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
-                        now: .now,
-                        forceRefreshEPG: false
-                    )
+                    await reloadFavorites(forceRefreshEPG: false)
                 }
             }
             .sheet(item: $inspectedChannel) { channel in
@@ -293,14 +281,23 @@ struct FavoritesGuideView: View {
 
     private func refreshFavoritesGuide() {
         Task {
-            await viewModel.loadFavorites(
-                from: modelContext,
-                sportsEvents: sportsGridStore.events,
-                matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
-                now: .now,
-                forceRefreshEPG: true
-            )
+            await reloadFavorites(forceRefreshEPG: true)
         }
+    }
+
+    private func reloadFavorites(forceRefreshEPG: Bool) async {
+        await viewModel.loadFavorites(
+            from: modelContext,
+            sportsEvents: sportsGridStore.events,
+            matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
+            now: .now,
+            forceRefreshEPG: forceRefreshEPG,
+            preferredRegions: appStore.preferredRegions,
+            initialHeyWhatsOnSchedules: sportsGridStore.heyWhatsOnChannelSchedules,
+            fetchHeyWhatsOnSchedules: { regions, force in
+                await sportsGridStore.loadChannelSchedules(for: regions, forceRefresh: force)
+            }
+        )
     }
 
     private func scrollToNow(using scrollProxy: ScrollViewProxy) {

@@ -7,6 +7,7 @@ struct WatchChannelView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(AppStore.self) private var appStore
     @Environment(ServerStore.self) private var serverStore
+    @Environment(SportsGridStore.self) private var sportsGridStore
     @Environment(PlayerStore.self) private var playerStore
 
     let channel: LiveChannel
@@ -14,6 +15,7 @@ struct WatchChannelView: View {
     var isPresentedModally = false
 
     @Query private var servers: [XtreamServer]
+    @State private var upcomingPrograms: [GuideProgram] = []
     @State private var isFullscreenPresented = false
     #if !os(tvOS)
     @State private var rotationState = RotationFullscreenState()
@@ -67,6 +69,9 @@ struct WatchChannelView: View {
                     autoDeinterlace: appStore.hardwareDeinterlace,
                     allowsPiP: appStore.backgroundPiPEnabled
                 )
+            }
+            .task(id: "\(channel.id)|\(serverStore.epgRevision)") {
+                await loadUpcomingSchedule()
             }
             .onChange(of: playerStore.isFullscreen) {
                 if !playerStore.isFullscreen {
@@ -178,6 +183,45 @@ struct WatchChannelView: View {
                 }
                 if !channel.epgChannelID.isEmpty {
                     LabeledContent("EPG ID", value: channel.epgChannelID)
+                }
+            }
+
+            if !upcomingPrograms.isEmpty {
+                Section("Schedule") {
+                    ForEach(upcomingPrograms) { program in
+                        let isLive = program.isLive(at: .now)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Text(program.title)
+                                    .font(.subheadline)
+                                    .fontWeight(isLive ? .semibold : .regular)
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(2)
+
+                                Spacer(minLength: 8)
+
+                                if isLive {
+                                    TagPillView(
+                                        title: "LIVE",
+                                        tint: Theme.liveRed,
+                                        background: Theme.liveRed.opacity(0.14)
+                                    )
+                                }
+                            }
+
+                            if let subtitle = program.subtitle, !subtitle.isEmpty {
+                                Text(subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+
+                            Text("\(program.startAt.formatted(.dateTime.hour().minute())) – \(program.endAt.formatted(.dateTime.hour().minute()))")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textTertiary)
+                        }
+                        .padding(.vertical, 2)
+                    }
                 }
             }
 
@@ -301,5 +345,53 @@ struct WatchChannelView: View {
             autoDeinterlace: appStore.hardwareDeinterlace,
             allowsPiP: appStore.backgroundPiPEnabled
         )
+    }
+
+    private func loadUpcomingSchedule() async {
+        let now = Date.now
+        let epgByKey = serverStore.epgProgramsByKey(
+            modelContext: modelContext,
+            windowStart: now.addingTimeInterval(-3600),
+            windowEnd: now.addingTimeInterval(24 * 3600)
+        )
+        let localPrograms = ChannelScheduleMatcher.localEPGPrograms(
+            serverID: channel.serverID,
+            epgChannelID: channel.epgChannelID,
+            resolvedEPGChannelID: channel.resolvedEPGChannelID,
+            normalizedName: channel.normalizedName,
+            region: channel.region,
+            in: epgByKey
+        )
+        .filter { $0.endAt > now }
+        .sorted { $0.startAt < $1.startAt }
+        .map { $0.toGuideProgram(channelID: channel.id) }
+
+        if !localPrograms.isEmpty {
+            upcomingPrograms = Array(localPrograms.prefix(5))
+            return
+        }
+
+        let targetRegions = BroadcastRegion.priorityRegions.contains(channel.region)
+            ? [channel.region]
+            : appStore.preferredRegions
+        let schedules = await sportsGridStore.loadChannelSchedules(for: targetRegions)
+        guard !Task.isCancelled else { return }
+
+        if let match = ChannelScheduleMatcher.match(
+            epgChannelID: channel.epgChannelID,
+            resolvedEPGChannelID: channel.resolvedEPGChannelID,
+            normalizedName: channel.normalizedName,
+            canonicalNetworkID: channel.canonicalNetworkID,
+            region: channel.region,
+            against: schedules
+        ) {
+            let feedPrograms = match.schedule.programs
+                .filter { $0.endAt > now }
+                .sorted { $0.startAt < $1.startAt }
+                .map { $0.toGuideProgram(channelID: channel.id, sourcePrefix: "hwo") }
+            upcomingPrograms = Array(feedPrograms.prefix(5))
+        } else {
+            upcomingPrograms = []
+        }
     }
 }

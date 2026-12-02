@@ -10,6 +10,7 @@ final class SportsGridStore {
     var events: [SportsEvent] = []
     var feedGeneratedAt: Date?
     var matchedChannelsByEventID: [String: [MatchedChannel]] = [:]
+    private(set) var heyWhatsOnChannelSchedules: [HeyWhatsOnChannelSchedule] = []
     var isLoading = false
     var errorMessage: String?
     private(set) var isMatchingChannels = false
@@ -21,6 +22,7 @@ final class SportsGridStore {
 
     private var baseEditorsPicks: [SportsEvent] = []
     private var basePremiumEvents: [SportsEvent] = []
+    private var hasLoadedRemoteAliases = false
 
     func refreshFeed(
         forceRefresh: Bool,
@@ -41,6 +43,7 @@ final class SportsGridStore {
             let (aliases, liveSports, picksResult) = await (aliasesTask, liveSportsTask, picksOutcome)
             if !aliases.isEmpty {
                 NetworkAliasRegistry.installRemoteAliases(aliases)
+                hasLoadedRemoteAliases = true
             }
 
             if let liveSports, !liveSports.events.isEmpty {
@@ -115,7 +118,8 @@ final class SportsGridStore {
                 iconURL: channel.iconURL,
                 isFavorite: channel.isFavorite,
                 directStreamURL: channel.directStreamURL,
-                streamUserAgent: channel.streamUserAgent
+                streamUserAgent: channel.streamUserAgent,
+                resolvedEPGChannelID: channel.resolvedEPGChannelID
             )
         }
 
@@ -144,6 +148,34 @@ final class SportsGridStore {
 
     func matchedChannels(for eventID: String) -> [MatchedChannel] {
         matchedChannelsByEventID[eventID] ?? []
+    }
+
+    func loadChannelSchedules(
+        for regions: [BroadcastRegion],
+        forceRefresh: Bool = false
+    ) async -> [HeyWhatsOnChannelSchedule] {
+        if forceRefresh || !hasLoadedRemoteAliases {
+            let aliases = await feedClient.fetchChannelAliases(forceRefresh: forceRefresh)
+            if !aliases.isEmpty {
+                NetworkAliasRegistry.installRemoteAliases(aliases)
+                hasLoadedRemoteAliases = true
+            }
+        }
+        let schedules = await feedClient.fetchChannelSchedules(
+            for: regions,
+            forceRefresh: forceRefresh
+        )
+        if !schedules.isEmpty || forceRefresh {
+            heyWhatsOnChannelSchedules = HeyWhatsOnClient.mergeChannelSchedules([
+                forceRefresh ? [] : heyWhatsOnChannelSchedules,
+                schedules
+            ])
+        }
+        return heyWhatsOnChannelSchedules
+    }
+
+    func matchedChannelSchedule(for channel: LiveChannelSnapshot) -> ChannelScheduleMatch? {
+        ChannelScheduleMatcher.match(channel: channel, against: heyWhatsOnChannelSchedules)
     }
 
     func editorsPicksCount(at now: Date, watchableOnly: Bool) -> Int {

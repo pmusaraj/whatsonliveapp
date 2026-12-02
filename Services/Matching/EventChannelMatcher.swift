@@ -79,11 +79,10 @@ actor EventChannelMatcher {
         let strippedEPGID = HeyWhatsOnClient.stripProviderPrefix(from: channel.epgChannelID)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        let channelPrograms: [EPGProgramSnapshot] = if strippedEPGID.isEmpty {
-            []
-        } else {
-            epgProgramsByKey["\(channel.serverID.uuidString):\(strippedEPGID)"] ?? []
-        }
+        let channelPrograms = ChannelScheduleMatcher.localEPGPrograms(
+            for: channel,
+            in: epgProgramsByKey
+        )
 
         // Tier 1: Direct Event / PPV feed name match
         if channel.isEventChannel {

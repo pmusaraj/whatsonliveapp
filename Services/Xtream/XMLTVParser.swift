@@ -9,16 +9,15 @@ actor XMLTVParser {
         windowEnd: Date,
         offsetMinutes: Int = 0
     ) throws -> [EPGProgramSnapshot] {
-        let xmlData = try GzipDecompressor.decompressIfNeeded(data)
-        let parser = XMLParser(data: xmlData)
-        return try runParser(
-            parser,
+        try parseWithMatching(
+            data: data,
             serverID: serverID,
             allowedChannelIDs: allowedChannelIDs,
+            channelTargets: [],
             windowStart: windowStart,
             windowEnd: windowEnd,
             offsetMinutes: offsetMinutes
-        )
+        ).programs
     }
 
     func parse(
@@ -29,6 +28,48 @@ actor XMLTVParser {
         windowEnd: Date,
         offsetMinutes: Int = 0
     ) throws -> [EPGProgramSnapshot] {
+        try parseWithMatching(
+            fileURL: fileURL,
+            serverID: serverID,
+            allowedChannelIDs: allowedChannelIDs,
+            channelTargets: [],
+            windowStart: windowStart,
+            windowEnd: windowEnd,
+            offsetMinutes: offsetMinutes
+        ).programs
+    }
+
+    func parseWithMatching(
+        data: Data,
+        serverID: UUID,
+        allowedChannelIDs: Set<String>,
+        channelTargets: [XMLTVChannelTarget],
+        windowStart: Date,
+        windowEnd: Date,
+        offsetMinutes: Int = 0
+    ) throws -> XMLTVParseResult {
+        let xmlData = try GzipDecompressor.decompressIfNeeded(data)
+        let parser = XMLParser(data: xmlData)
+        return try runParser(
+            parser,
+            serverID: serverID,
+            allowedChannelIDs: allowedChannelIDs,
+            channelTargets: channelTargets,
+            windowStart: windowStart,
+            windowEnd: windowEnd,
+            offsetMinutes: offsetMinutes
+        )
+    }
+
+    func parseWithMatching(
+        fileURL: URL,
+        serverID: UUID,
+        allowedChannelIDs: Set<String>,
+        channelTargets: [XMLTVChannelTarget],
+        windowStart: Date,
+        windowEnd: Date,
+        offsetMinutes: Int = 0
+    ) throws -> XMLTVParseResult {
         let unpackedURL = try GzipDecompressor.decompressFileIfNeeded(at: fileURL)
         defer {
             if unpackedURL != fileURL {
@@ -43,6 +84,7 @@ actor XMLTVParser {
             parser,
             serverID: serverID,
             allowedChannelIDs: allowedChannelIDs,
+            channelTargets: channelTargets,
             windowStart: windowStart,
             windowEnd: windowEnd,
             offsetMinutes: offsetMinutes
@@ -53,13 +95,15 @@ actor XMLTVParser {
         _ parser: XMLParser,
         serverID: UUID,
         allowedChannelIDs: Set<String>,
+        channelTargets: [XMLTVChannelTarget],
         windowStart: Date,
         windowEnd: Date,
         offsetMinutes: Int
-    ) throws -> [EPGProgramSnapshot] {
+    ) throws -> XMLTVParseResult {
         let delegate = XMLTVParserDelegate(
             serverID: serverID,
             allowedChannelIDs: allowedChannelIDs,
+            channelTargets: channelTargets,
             windowStart: windowStart,
             windowEnd: windowEnd,
             offsetMinutes: offsetMinutes
@@ -71,6 +115,9 @@ actor XMLTVParser {
         if !ok && delegate.programs.isEmpty {
             throw XtreamError.decodingFailed("xmltv")
         }
-        return delegate.programs.sorted { $0.startAt < $1.startAt }
+        return XMLTVParseResult(
+            programs: delegate.programs.sorted { $0.startAt < $1.startAt },
+            matchedEPGIDByChannelID: delegate.matchedEPGIDByChannelID
+        )
     }
 }

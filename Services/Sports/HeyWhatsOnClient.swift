@@ -3,6 +3,7 @@ import Foundation
 actor HeyWhatsOnClient: SportsScheduleProvider {
     static let defaultFeedURL = URL(string: "https://heywhatson.tv/data/editors-picks.json")
     static let liveSportsFeedURL = URL(string: "https://heywhatson.tv/data/live-sports.json")
+    static let defaultDataBaseURL = URL(string: "https://heywhatson.tv/data")
     static let stableEPGURLString = "https://heywhatson.tv/data/uhf/epg-stable.xml.gz"
     static let sportsEPGURLString = "https://heywhatson.tv/data/uhf/epg-sports.xml.gz"
     static let channelAliasesURL = URL(string: "https://heywhatson.tv/data/uhf/channel-aliases.json")
@@ -25,6 +26,7 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
     private let feedURL: URL?
     private let liveSportsURL: URL?
     private let channelAliasesURL: URL?
+    private let dataBaseURL: URL?
     private let decoder = JSONDecoder()
 
     private var cachedResult: SportsFeedResult?
@@ -34,26 +36,43 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
     private var cachedAliases: [HeyWhatsOnChannelAliasDTO]?
     private var lastAliasesFetchedAt: Date?
     private var cachedPremiumByRegion: [BroadcastRegion: (fetchedAt: Date, events: [SportsEvent])] = [:]
+    private var cachedChannelSchedulesByRegion: [BroadcastRegion: (fetchedAt: Date, schedules: [HeyWhatsOnChannelSchedule])] = [:]
     private let cacheTTL: TimeInterval = 300
+    private let channelSchedulesCacheTTL: TimeInterval = 900
     private let aliasesCacheTTL: TimeInterval = 86_400
 
     init(
         session: URLSession = .shared,
         feedURL: URL? = HeyWhatsOnClient.defaultFeedURL,
         liveSportsURL: URL? = HeyWhatsOnClient.liveSportsFeedURL,
-        channelAliasesURL: URL? = HeyWhatsOnClient.channelAliasesURL
+        channelAliasesURL: URL? = HeyWhatsOnClient.channelAliasesURL,
+        dataBaseURL: URL? = HeyWhatsOnClient.defaultDataBaseURL
     ) {
         self.session = session
         self.feedURL = feedURL
         self.liveSportsURL = liveSportsURL
         self.channelAliasesURL = channelAliasesURL
+        self.dataBaseURL = dataBaseURL
     }
 
-    static func premiumFeedURL(for region: BroadcastRegion) -> URL? {
+    static func countryFeedURL(
+        for region: BroadcastRegion,
+        baseURL: URL? = HeyWhatsOnClient.defaultDataBaseURL
+    ) -> URL? {
         guard BroadcastRegion.priorityRegions.contains(region) else {
             return nil
         }
-        return URL(string: "https://heywhatson.tv/data/premium-\(region.rawValue).json")
+        return baseURL?.appendingPathComponent("\(region.rawValue).json")
+    }
+
+    static func premiumFeedURL(
+        for region: BroadcastRegion,
+        baseURL: URL? = HeyWhatsOnClient.defaultDataBaseURL
+    ) -> URL? {
+        guard BroadcastRegion.priorityRegions.contains(region) else {
+            return nil
+        }
+        return baseURL?.appendingPathComponent("premium-\(region.rawValue).json")
     }
 
     func fetchSportsFeed(forceRefresh: Bool = false) async throws -> SportsFeedResult {
@@ -163,7 +182,7 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
                let cached = cachedPremiumByRegion[region],
                now.timeIntervalSince(cached.fetchedAt) < cacheTTL {
                 freshEvents.append(contentsOf: cached.events)
-            } else if let url = Self.premiumFeedURL(for: region) {
+            } else if let url = Self.premiumFeedURL(for: region, baseURL: dataBaseURL) {
                 regionsToFetch.append((region, url))
             }
         }
@@ -204,6 +223,211 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
         }
 
         return freshEvents
+    }
+
+    func fetchChannelSchedules(
+        for regions: [BroadcastRegion],
+        forceRefresh: Bool = false
+    ) async -> [HeyWhatsOnChannelSchedule] {
+        let now = Date.now
+        var seenRegions = Set<BroadcastRegion>()
+        let targets = regions.filter { region in
+            BroadcastRegion.priorityRegions.contains(region) && seenRegions.insert(region).inserted
+        }
+        guard !targets.isEmpty else { return [] }
+
+        var schedulesByRegion: [BroadcastRegion: [HeyWhatsOnChannelSchedule]] = [:]
+        var fetchJobs: [(region: BroadcastRegion, url: URL)] = []
+
+        for region in targets {
+            if !forceRefresh,
+               let cached = cachedChannelSchedulesByRegion[region],
+               now.timeIntervalSince(cached.fetchedAt) < channelSchedulesCacheTTL {
+                schedulesByRegion[region] = cached.schedules
+            } else {
+                if let freeURL = Self.countryFeedURL(for: region, baseURL: dataBaseURL) {
+                    fetchJobs.append((region, freeURL))
+                }
+                if let premiumURL = Self.premiumFeedURL(for: region, baseURL: dataBaseURL) {
+                    fetchJobs.append((region, premiumURL))
+                }
+            }
+        }
+
+        if !fetchJobs.isEmpty {
+            let session = self.session
+            let fetchedLists: [(BroadcastRegion, [HeyWhatsOnChannelSchedule]?)] = await withTaskGroup(
+                of: (BroadcastRegion, [HeyWhatsOnChannelSchedule]?).self
+            ) { group in
+                for job in fetchJobs {
+                    group.addTask {
+                        let decoded = await Self.fetchSingleChannelScheduleFeed(
+                            url: job.url,
+                            session: session,
+                            forceRefresh: forceRefresh
+                        )
+                        return (job.region, decoded)
+                    }
+                }
+
+                var results: [(BroadcastRegion, [HeyWhatsOnChannelSchedule]?)] = []
+                for await pair in group {
+                    results.append(pair)
+                }
+                return results
+            }
+
+            var groupedByRegion: [BroadcastRegion: [[HeyWhatsOnChannelSchedule]]] = [:]
+            var succeededRegions = Set<BroadcastRegion>()
+            for (region, maybeSchedules) in fetchedLists {
+                if let maybeSchedules {
+                    succeededRegions.insert(region)
+                    groupedByRegion[region, default: []].append(maybeSchedules)
+                }
+            }
+
+            let fetchedAt = Date.now
+            for region in succeededRegions {
+                let merged = Self.mergeChannelSchedules(groupedByRegion[region] ?? [])
+                cachedChannelSchedulesByRegion[region] = (fetchedAt: fetchedAt, schedules: merged)
+                schedulesByRegion[region] = merged
+            }
+        }
+
+        return Self.mergeChannelSchedules(targets.compactMap { schedulesByRegion[$0] })
+    }
+
+    private static func fetchSingleChannelScheduleFeed(
+        url: URL,
+        session: URLSession,
+        forceRefresh: Bool
+    ) async -> [HeyWhatsOnChannelSchedule]? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.cachePolicy = forceRefresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+
+        guard let (data, response) = try? await session.data(for: request),
+              let httpResponse = response as? HTTPURLResponse,
+              (200 ... 299).contains(httpResponse.statusCode),
+              let decoded = try? JSONDecoder().decode(HeyWhatsOnPremiumResponse.self, from: data) else {
+            return nil
+        }
+
+        return mapChannelSchedules(decoded)
+    }
+
+    static func mapChannelSchedules(_ response: HeyWhatsOnPremiumResponse) -> [HeyWhatsOnChannelSchedule] {
+        let region = BroadcastRegion(countryCode: response.country)
+        var schedules: [HeyWhatsOnChannelSchedule] = []
+        schedules.reserveCapacity(response.channels.count)
+
+        for channel in response.channels {
+            guard let rawPrograms = channel.programs, !rawPrograms.isEmpty else { continue }
+
+            var programs: [ScheduleProgram] = []
+            programs.reserveCapacity(rawPrograms.count)
+
+            for program in rawPrograms {
+                let title = program.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty,
+                      let startAt = ISO8601DateParser.parse(program.startAt),
+                      let endAt = ISO8601DateParser.parse(program.endAt),
+                      startAt < endAt else {
+                    continue
+                }
+
+                let subtitle = program.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let descriptionText = program.description?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                programs.append(
+                    ScheduleProgram(
+                        title: title,
+                        subtitle: subtitle?.isEmpty == true ? nil : subtitle,
+                        descriptionText: descriptionText?.isEmpty == true ? nil : descriptionText,
+                        startAt: startAt,
+                        endAt: endAt
+                    )
+                )
+            }
+
+            guard !programs.isEmpty else { continue }
+
+            let strippedID = stripProviderPrefix(from: channel.id)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            guard !strippedID.isEmpty else { continue }
+
+            let normalizedInfo = ChannelNormalizer.normalize(
+                name: channel.name,
+                categoryName: "",
+                hintRegion: region
+            )
+            let resolvedNetworkID = normalizedInfo.canonicalNetworkID ?? channel.canonicalNetworkId
+
+            schedules.append(
+                HeyWhatsOnChannelSchedule(
+                    id: "\(region.rawValue):\(strippedID)",
+                    region: region,
+                    channelID: channel.id,
+                    strippedChannelID: strippedID,
+                    channelName: channel.name,
+                    normalizedName: normalizedInfo.cleanedName,
+                    canonicalNetworkID: resolvedNetworkID,
+                    programs: programs.sorted { $0.startAt < $1.startAt }
+                )
+            )
+        }
+
+        return schedules
+    }
+
+    static func mergeChannelSchedules(_ lists: [[HeyWhatsOnChannelSchedule]]) -> [HeyWhatsOnChannelSchedule] {
+        var byID: [String: HeyWhatsOnChannelSchedule] = [:]
+        var orderedIDs: [String] = []
+
+        for list in lists {
+            for schedule in list {
+                guard let existing = byID[schedule.id] else {
+                    byID[schedule.id] = schedule
+                    orderedIDs.append(schedule.id)
+                    continue
+                }
+
+                var programsByStart: [Int: ScheduleProgram] = [:]
+                programsByStart.reserveCapacity(existing.programs.count + schedule.programs.count)
+                for prog in existing.programs {
+                    programsByStart[Int(prog.startAt.timeIntervalSince1970)] = prog
+                }
+                for prog in schedule.programs {
+                    let key = Int(prog.startAt.timeIntervalSince1970)
+                    if programsByStart[key] == nil {
+                        programsByStart[key] = prog
+                    }
+                }
+                let mergedPrograms = programsByStart.values.sorted { $0.startAt < $1.startAt }
+
+                let preferredName: String = if existing.programs.count != schedule.programs.count {
+                    existing.programs.count >= schedule.programs.count ? existing.channelName : schedule.channelName
+                } else {
+                    existing.channelName.count <= schedule.channelName.count ? existing.channelName : schedule.channelName
+                }
+                let preferredNormalized = preferredName == existing.channelName ? existing.normalizedName : schedule.normalizedName
+                let preferredChannelID = preferredName == existing.channelName ? existing.channelID : schedule.channelID
+
+                byID[schedule.id] = HeyWhatsOnChannelSchedule(
+                    id: existing.id,
+                    region: existing.region,
+                    channelID: preferredChannelID,
+                    strippedChannelID: existing.strippedChannelID,
+                    channelName: preferredName,
+                    normalizedName: preferredNormalized,
+                    canonicalNetworkID: existing.canonicalNetworkID ?? schedule.canonicalNetworkID,
+                    programs: mergedPrograms
+                )
+            }
+        }
+
+        return orderedIDs.compactMap { byID[$0] }
     }
 
     private static func fetchSinglePremiumRegion(

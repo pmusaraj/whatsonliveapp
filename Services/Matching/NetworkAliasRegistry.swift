@@ -5,6 +5,8 @@ enum NetworkAliasRegistry {
     private struct RemoteAliasStore: Sendable {
         var regionAliases: [BroadcastRegion: [String: String]] = [:]
         var globalAliases: [String: String] = [:]
+        var regionXMLTVAliases: [BroadcastRegion: [String: String]] = [:]
+        var globalXMLTVAliases: [String: String] = [:]
     }
 
     private static let remoteAliasStorage = OSAllocatedUnfairLock(initialState: RemoteAliasStore())
@@ -40,12 +42,49 @@ enum NetworkAliasRegistry {
         return nil
     }
 
+    static func resolveXMLTVChannelID(cleanedName: String, region: BroadcastRegion) -> String? {
+        let key = canonicalLookupKey(cleanedName)
+        guard !key.isEmpty else { return nil }
+
+        return remoteAliasStorage.withLock { store in
+            if region != .other, let regional = store.regionXMLTVAliases[region]?[key] {
+                return regional
+            }
+            return store.globalXMLTVAliases[key]
+        }
+    }
+
     static func installRemoteAliases(_ entries: [HeyWhatsOnChannelAliasDTO]) {
         var regionAliases: [BroadcastRegion: [String: String]] = [:]
         var globalAliasesMap: [String: String] = [:]
+        var regionXMLTVAliases: [BroadcastRegion: [String: String]] = [:]
+        var globalXMLTVAliases: [String: String] = [:]
 
         for entry in entries {
             let region = BroadcastRegion(countryCode: entry.country)
+            let cleanedAlias = ChannelNormalizer.cleanedNameOnly(from: entry.alias)
+            let keys = Set(
+                [
+                    canonicalLookupKey(cleanedAlias),
+                    entry.normalizedAlias.map(canonicalLookupKey) ?? ""
+                ].filter { !$0.isEmpty }
+            )
+
+            let strippedXMLTV = HeyWhatsOnClient.stripProviderPrefix(from: entry.targetXmltvId)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if !strippedXMLTV.isEmpty {
+                for lookupKey in keys {
+                    if region == .other {
+                        if globalXMLTVAliases[lookupKey] == nil {
+                            globalXMLTVAliases[lookupKey] = strippedXMLTV
+                        }
+                    } else if regionXMLTVAliases[region, default: [:]][lookupKey] == nil {
+                        regionXMLTVAliases[region, default: [:]][lookupKey] = strippedXMLTV
+                    }
+                }
+            }
+
             let canonicalID: String? = if let explicit = entry.canonicalNetworkId, !explicit.isEmpty {
                 explicit
             } else {
@@ -55,14 +94,6 @@ enum NetworkAliasRegistry {
                 )
             }
             guard let canonicalID, !canonicalID.isEmpty else { continue }
-
-            let cleanedAlias = ChannelNormalizer.cleanedNameOnly(from: entry.alias)
-            let keys = Set(
-                [
-                    canonicalLookupKey(cleanedAlias),
-                    entry.normalizedAlias.map(canonicalLookupKey) ?? ""
-                ].filter { !$0.isEmpty }
-            )
 
             for lookupKey in keys {
                 if region == .other {
@@ -77,11 +108,35 @@ enum NetworkAliasRegistry {
             }
         }
 
+        // Second pass: index targetName for XMLTV lookup only if no explicit alias claimed that key.
+        for entry in entries {
+            let region = BroadcastRegion(countryCode: entry.country)
+            let strippedXMLTV = HeyWhatsOnClient.stripProviderPrefix(from: entry.targetXmltvId)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            guard !strippedXMLTV.isEmpty else { continue }
+
+            let targetKey = canonicalLookupKey(ChannelNormalizer.cleanedNameOnly(from: entry.targetName))
+            guard !targetKey.isEmpty else { continue }
+
+            if region == .other {
+                if globalXMLTVAliases[targetKey] == nil {
+                    globalXMLTVAliases[targetKey] = strippedXMLTV
+                }
+            } else if regionXMLTVAliases[region, default: [:]][targetKey] == nil {
+                regionXMLTVAliases[region, default: [:]][targetKey] = strippedXMLTV
+            }
+        }
+
         let finalRegionAliases = regionAliases
         let finalGlobalAliases = globalAliasesMap
+        let finalRegionXMLTVAliases = regionXMLTVAliases
+        let finalGlobalXMLTVAliases = globalXMLTVAliases
         remoteAliasStorage.withLock { store in
             store.regionAliases = finalRegionAliases
             store.globalAliases = finalGlobalAliases
+            store.regionXMLTVAliases = finalRegionXMLTVAliases
+            store.globalXMLTVAliases = finalGlobalXMLTVAliases
         }
     }
 
@@ -89,6 +144,8 @@ enum NetworkAliasRegistry {
         remoteAliasStorage.withLock { store in
             store.regionAliases.removeAll()
             store.globalAliases.removeAll()
+            store.regionXMLTVAliases.removeAll()
+            store.globalXMLTVAliases.removeAll()
         }
     }
 

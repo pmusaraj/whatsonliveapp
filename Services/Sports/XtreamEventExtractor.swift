@@ -43,13 +43,11 @@ enum XtreamEventExtractor {
                 continue
             }
 
-            let epgID = HeyWhatsOnClient.stripProviderPrefix(from: channel.epgChannelID)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            guard !epgID.isEmpty else { continue }
-
-            let epgKey = "\(channel.serverID.uuidString):\(epgID)"
-            if let liveProgram = epgProgramsByKey[epgKey]?.first(where: { $0.isLive(at: now) }),
+            let localPrograms = ChannelScheduleMatcher.localEPGPrograms(
+                for: channel,
+                in: epgProgramsByKey
+            )
+            if let liveProgram = localPrograms.first(where: { $0.isLive(at: now) }),
                let extracted = PPVChannelClassifier.extractEventInfo(
                    from: liveProgram.title,
                    categoryName: channel.categoryName

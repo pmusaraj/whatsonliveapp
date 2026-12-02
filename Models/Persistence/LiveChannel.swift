@@ -22,6 +22,7 @@ final class LiveChannel {
     var isFavorite: Bool
     var directStreamURL: String = ""
     var streamUserAgent: String = ""
+    var resolvedEPGChannelID: String = ""
 
     init(
         serverID: UUID,
@@ -41,7 +42,8 @@ final class LiveChannel {
         iconURL: String,
         isFavorite: Bool = false,
         directStreamURL: String = "",
-        streamUserAgent: String = ""
+        streamUserAgent: String = "",
+        resolvedEPGChannelID: String = ""
     ) {
         self.id = "\(serverID.uuidString):\(streamID)"
         self.serverID = serverID
@@ -62,6 +64,7 @@ final class LiveChannel {
         self.isFavorite = isFavorite
         self.directStreamURL = directStreamURL
         self.streamUserAgent = streamUserAgent
+        self.resolvedEPGChannelID = resolvedEPGChannelID
     }
 
     var region: BroadcastRegion {
@@ -101,7 +104,8 @@ final class LiveChannel {
             iconURL: iconURL,
             isFavorite: isFavorite,
             directStreamURL: directStreamURL,
-            streamUserAgent: streamUserAgent
+            streamUserAgent: streamUserAgent,
+            resolvedEPGChannelID: resolvedEPGChannelID
         )
     }
 }

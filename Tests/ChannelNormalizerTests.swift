@@ -182,4 +182,62 @@ struct ChannelNormalizerTests {
         let espn = ChannelNormalizer.normalize(name: "USA-ESPN", categoryName: "USA")
         #expect(espn.canonicalNetworkID == "espn_us")
     }
+
+    @Test("Stores and resolves targetXmltvId from remote aliases including non-sports channels")
+    func storesRemoteXMLTVAliases() {
+        defer { NetworkAliasRegistry.clearRemoteAliases() }
+
+        NetworkAliasRegistry.installRemoteAliases([
+            HeyWhatsOnChannelAliasDTO(
+                alias: "Canada- CBC Toronto HD",
+                normalizedAlias: "cbc toronto",
+                country: "CA",
+                targetXmltvId: "CA:CBLTDT.ca",
+                targetName: "CBC (CBLT) Toronto, ON",
+                canonicalNetworkId: nil,
+                isSports: false
+            ),
+            HeyWhatsOnChannelAliasDTO(
+                alias: "FR-13eme_Rue",
+                normalizedAlias: "13eme rue",
+                country: "FR",
+                targetXmltvId: "FR:13emeRue.fr",
+                targetName: "13ème rue",
+                canonicalNetworkId: nil,
+                isSports: false
+            ),
+            HeyWhatsOnChannelAliasDTO(
+                alias: "UK-BBC 1",
+                normalizedAlias: "bbc 1",
+                country: "UK",
+                targetXmltvId: "UK:BBCOne.uk",
+                targetName: "BBC One",
+                canonicalNetworkId: "bbc_one_uk",
+                isSports: false
+            ),
+            HeyWhatsOnChannelAliasDTO(
+                alias: "FR-SP:Bein-Sports-1FR V2",
+                normalizedAlias: "bein sports 1",
+                country: "FR",
+                targetXmltvId: "FR:beINSports1.fr",
+                targetName: "beIN SPORTS 1",
+                canonicalNetworkId: "bein_sports_1_fr",
+                isSports: true
+            )
+        ])
+
+        let cbc = ChannelNormalizer.normalize(name: "Canada- CBC Toronto HD", categoryName: "Canada")
+        #expect(cbc.canonicalNetworkID == nil)
+        #expect(NetworkAliasRegistry.resolveXMLTVChannelID(cleanedName: cbc.cleanedName, region: cbc.region) == "cbltdt.ca")
+
+        let rue = ChannelNormalizer.normalize(name: "FR-13eme_Rue", categoryName: "French-HD")
+        #expect(NetworkAliasRegistry.resolveXMLTVChannelID(cleanedName: rue.cleanedName, region: rue.region) == "13emerue.fr")
+
+        let bbc1 = ChannelNormalizer.normalize(name: "UK-BBC 1", categoryName: "UK")
+        #expect(NetworkAliasRegistry.resolveXMLTVChannelID(cleanedName: bbc1.cleanedName, region: bbc1.region) == "bbcone.uk")
+        #expect(NetworkAliasRegistry.resolveXMLTVChannelID(cleanedName: "BBC One", region: .uk) == "bbcone.uk")
+
+        let bein1 = ChannelNormalizer.normalize(name: "FR-SP:Bein-Sports-1FR V2", categoryName: "French Sports")
+        #expect(NetworkAliasRegistry.resolveXMLTVChannelID(cleanedName: bein1.cleanedName, region: bein1.region) == "beinsports1.fr")
+    }
 }

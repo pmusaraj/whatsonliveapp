@@ -6,7 +6,7 @@ import SwiftData
 @MainActor
 final class FavoritesGuideViewModel {
     private static let epgRefreshInterval: TimeInterval = 600
-    private static let maxConcurrentEPGRequests = 5
+    private nonisolated static let maxConcurrentEPGRequests = 5
 
     private let xtreamClient = XtreamClient()
 
@@ -14,6 +14,7 @@ final class FavoritesGuideViewModel {
     private(set) var isRefreshingEPG = false
 
     private var epgCacheByChannelID: [String: (fetchedAt: Date, programs: [GuideProgram])] = [:]
+    private var heyWhatsOnSchedules: [HeyWhatsOnChannelSchedule] = []
     private var refreshGeneration = 0
 
     func loadFavorites(
@@ -21,10 +22,20 @@ final class FavoritesGuideViewModel {
         sportsEvents: [SportsEvent],
         matchedChannelsByEventID: [String: [MatchedChannel]],
         now: Date,
-        forceRefreshEPG: Bool
+        forceRefreshEPG: Bool,
+        preferredRegions: [BroadcastRegion] = BroadcastRegion.priorityRegions,
+        initialHeyWhatsOnSchedules: [HeyWhatsOnChannelSchedule] = [],
+        fetchHeyWhatsOnSchedules: (@MainActor @Sendable (_ regions: [BroadcastRegion], _ forceRefresh: Bool) async -> [HeyWhatsOnChannelSchedule])? = nil
     ) async {
         refreshGeneration += 1
         let generation = refreshGeneration
+
+        if !initialHeyWhatsOnSchedules.isEmpty {
+            heyWhatsOnSchedules = HeyWhatsOnClient.mergeChannelSchedules([
+                heyWhatsOnSchedules,
+                initialHeyWhatsOnSchedules
+            ])
+        }
 
         let favoriteDescriptor = FetchDescriptor<LiveChannel>(
             predicate: #Predicate { $0.isFavorite == true },
@@ -61,6 +72,10 @@ final class FavoritesGuideViewModel {
             let item: ChannelBrowserItem
             let streamID: Int
             let server: ServerSummary?
+            let normalizedName: String
+            let canonicalNetworkID: String?
+            let epgChannelID: String
+            let resolvedEPGChannelID: String
             let matchedEvents: [SportsEvent]
             let localGuidePrograms: [GuideProgram]
         }
@@ -68,13 +83,14 @@ final class FavoritesGuideViewModel {
         let prepared: [PreparedFavorite] = favorites.map { channel in
             let server = serversByID[channel.serverID]
             let categoryKey = "\(channel.serverID.uuidString):\(channel.categoryID)"
-            let strippedEPG = HeyWhatsOnClient.stripProviderPrefix(from: channel.epgChannelID)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            let localKey = "\(channel.serverID.uuidString):\(strippedEPG)"
-            let localGuidePrograms = strippedEPG.isEmpty
-                ? []
-                : (localEPGByKey[localKey] ?? []).map { $0.toGuideProgram(channelID: channel.id) }
+            let localGuidePrograms = ChannelScheduleMatcher.localEPGPrograms(
+                serverID: channel.serverID,
+                epgChannelID: channel.epgChannelID,
+                resolvedEPGChannelID: channel.resolvedEPGChannelID,
+                normalizedName: channel.normalizedName,
+                region: channel.region,
+                in: localEPGByKey
+            ).map { $0.toGuideProgram(channelID: channel.id) }
 
             let browserItem = ChannelBrowserItem(
                 id: channel.id,
@@ -98,6 +114,10 @@ final class FavoritesGuideViewModel {
                 item: browserItem,
                 streamID: channel.streamID,
                 server: server,
+                normalizedName: channel.normalizedName,
+                canonicalNetworkID: channel.canonicalNetworkID,
+                epgChannelID: channel.epgChannelID,
+                resolvedEPGChannelID: channel.resolvedEPGChannelID,
                 matchedEvents: eventsByChannelID[channel.id] ?? [],
                 localGuidePrograms: localGuidePrograms
             )
@@ -108,8 +128,21 @@ final class FavoritesGuideViewModel {
                 let sourceEPG = entry.localGuidePrograms.isEmpty
                     ? (epgCacheByChannelID[entry.item.id]?.programs ?? [])
                     : entry.localGuidePrograms
+                let heyWhatsOnPrograms: [GuideProgram] = if let match = ChannelScheduleMatcher.match(
+                    epgChannelID: entry.epgChannelID,
+                    resolvedEPGChannelID: entry.resolvedEPGChannelID,
+                    normalizedName: entry.normalizedName,
+                    canonicalNetworkID: entry.canonicalNetworkID,
+                    region: entry.item.region,
+                    against: heyWhatsOnSchedules
+                ) {
+                    match.schedule.programs.map { $0.toGuideProgram(channelID: entry.item.id, sourcePrefix: "hwo") }
+                } else {
+                    []
+                }
                 let merged = Self.mergePrograms(
                     epgPrograms: sourceEPG,
+                    heyWhatsOnPrograms: heyWhatsOnPrograms,
                     matchedEvents: entry.matchedEvents,
                     channelID: entry.item.id,
                     windowStart: windowStart,
@@ -138,9 +171,34 @@ final class FavoritesGuideViewModel {
             return now.timeIntervalSince(cached.fetchedAt) > Self.epgRefreshInterval
         }
 
-        guard !staleEntries.isEmpty else {
+        let needsHeyWhatsOn = fetchHeyWhatsOnSchedules != nil && (
+            forceRefreshEPG || prepared.contains { $0.localGuidePrograms.isEmpty }
+        )
+
+        guard needsHeyWhatsOn || !staleEntries.isEmpty else {
             isRefreshingEPG = false
             return
+        }
+
+        var seenRegions = Set<BroadcastRegion>()
+        var heyWhatsOnRegions: [BroadcastRegion] = []
+        var hasUntaggedRegion = false
+        for entry in prepared {
+            let region = entry.item.region
+            if BroadcastRegion.priorityRegions.contains(region) {
+                if seenRegions.insert(region).inserted {
+                    heyWhatsOnRegions.append(region)
+                }
+            } else {
+                hasUntaggedRegion = true
+            }
+        }
+        if hasUntaggedRegion || heyWhatsOnRegions.isEmpty {
+            for region in preferredRegions where BroadcastRegion.priorityRegions.contains(region) {
+                if seenRegions.insert(region).inserted {
+                    heyWhatsOnRegions.append(region)
+                }
+            }
         }
 
         isRefreshingEPG = true
@@ -151,31 +209,14 @@ final class FavoritesGuideViewModel {
         }
 
         let client = xtreamClient
-        let results: [(String, [GuideProgram])] = await withTaskGroup(of: (String, [GuideProgram]).self) { group in
-            var iterator = staleEntries.makeIterator()
-            var activeCount = 0
+        async let shortEPGTask: [(String, [GuideProgram])] = {
+            guard !staleEntries.isEmpty else { return [] }
+            return await withTaskGroup(of: (String, [GuideProgram]).self) { group in
+                var iterator = staleEntries.makeIterator()
+                var activeCount = 0
 
-            while activeCount < Self.maxConcurrentEPGRequests, let next = iterator.next(), let server = next.server {
-                activeCount += 1
-                let channelID = next.item.id
-                let streamID = next.streamID
-                group.addTask {
-                    let fetched = (try? await client.fetchShortEPG(
-                        baseURL: server.baseURL,
-                        username: server.username,
-                        password: server.password,
-                        userAgent: server.userAgent,
-                        streamID: streamID,
-                        channelID: channelID
-                    )) ?? []
-                    return (channelID, fetched)
-                }
-            }
-
-            var collected: [(String, [GuideProgram])] = []
-            while let pair = await group.next() {
-                collected.append(pair)
-                if !Task.isCancelled, let next = iterator.next(), let server = next.server {
+                while activeCount < Self.maxConcurrentEPGRequests, let next = iterator.next(), let server = next.server {
+                    activeCount += 1
                     let channelID = next.item.id
                     let streamID = next.streamID
                     group.addTask {
@@ -190,11 +231,47 @@ final class FavoritesGuideViewModel {
                         return (channelID, fetched)
                     }
                 }
+
+                var collected: [(String, [GuideProgram])] = []
+                while let pair = await group.next() {
+                    collected.append(pair)
+                    if !Task.isCancelled, let next = iterator.next(), let server = next.server {
+                        let channelID = next.item.id
+                        let streamID = next.streamID
+                        group.addTask {
+                            let fetched = (try? await client.fetchShortEPG(
+                                baseURL: server.baseURL,
+                                username: server.username,
+                                password: server.password,
+                                userAgent: server.userAgent,
+                                streamID: streamID,
+                                channelID: channelID
+                            )) ?? []
+                            return (channelID, fetched)
+                        }
+                    }
+                }
+                return collected
             }
-            return collected
+        }()
+
+        let fetchedHeyWhatsOn: [HeyWhatsOnChannelSchedule]?
+        if needsHeyWhatsOn, let fetchHeyWhatsOnSchedules {
+            fetchedHeyWhatsOn = await fetchHeyWhatsOnSchedules(heyWhatsOnRegions, forceRefreshEPG)
+        } else {
+            fetchedHeyWhatsOn = nil
         }
 
+        let results = await shortEPGTask
+
         guard !Task.isCancelled, generation == refreshGeneration else { return }
+
+        if let fetchedHeyWhatsOn, !fetchedHeyWhatsOn.isEmpty {
+            heyWhatsOnSchedules = HeyWhatsOnClient.mergeChannelSchedules([
+                forceRefreshEPG ? [] : heyWhatsOnSchedules,
+                fetchedHeyWhatsOn
+            ])
+        }
 
         let fetchedAt = Date.now
         for (channelID, programs) in results {
@@ -205,6 +282,7 @@ final class FavoritesGuideViewModel {
 
     static func mergePrograms(
         epgPrograms: [GuideProgram],
+        heyWhatsOnPrograms: [GuideProgram] = [],
         matchedEvents: [SportsEvent],
         channelID: String,
         windowStart: Date,
@@ -213,6 +291,11 @@ final class FavoritesGuideViewModel {
         let overlappingEPG = epgPrograms.filter { $0.endAt > windowStart && $0.startAt < windowEnd }
         if !overlappingEPG.isEmpty {
             return resolveOverlaps(overlappingEPG)
+        }
+
+        let overlappingHeyWhatsOn = heyWhatsOnPrograms.filter { $0.endAt > windowStart && $0.startAt < windowEnd }
+        if !overlappingHeyWhatsOn.isEmpty {
+            return resolveOverlaps(overlappingHeyWhatsOn)
         }
 
         var seenEventIDs = Set<String>()

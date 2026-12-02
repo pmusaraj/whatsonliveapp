@@ -21,6 +21,9 @@ struct ChannelInspectorSheet: View {
                     LabeledContent("Cleaned Name", value: channel.normalizedName)
                     LabeledContent("Detected Region", value: channel.region.displayName)
                     LabeledContent("Canonical Network", value: channel.canonicalNetworkID ?? "Unmapped")
+                    if !channel.resolvedEPGChannelID.isEmpty {
+                        LabeledContent("Resolved EPG ID", value: channel.resolvedEPGChannelID)
+                    }
                     LabeledContent("Quality Tier", value: channel.resolutionTier.badgeLabel ?? "Unknown")
                     if let fps = channel.fpsHint {
                         LabeledContent("FPS Hint", value: "\(fps) fps")
