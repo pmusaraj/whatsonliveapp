@@ -8,6 +8,7 @@ struct CategorySelectionView: View {
     let serverID: UUID
 
     @Query(sort: \LiveCategory.name) private var allCategories: [LiveCategory]
+    #if !os(tvOS)
     @State private var searchText = ""
 
     private var serverCategories: [LiveCategory] {
@@ -16,8 +17,13 @@ struct CategorySelectionView: View {
         guard !query.isEmpty else { return mine }
         return mine.filter { $0.name.localizedStandardContains(query) }
     }
+    #endif
 
     var body: some View {
+        #if os(tvOS)
+        TVCategorySelectionView(serverID: serverID)
+            .toolbar(.hidden, for: .navigationBar)
+        #else
         List {
             if serverCategories.isEmpty {
                 ContentUnavailableView.search
@@ -49,5 +55,6 @@ struct CategorySelectionView: View {
                 }
             }
         }
+        #endif
     }
 }

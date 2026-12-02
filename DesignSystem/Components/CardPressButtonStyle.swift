@@ -1,8 +1,15 @@
 import SwiftUI
 
 struct CardPressButtonStyle: ButtonStyle {
+    var focusedScale: Double = 1.04
+    var cornerRadius: Double = Theme.cardCornerRadius
+
     func makeBody(configuration: Configuration) -> some View {
-        PressContainer(configuration: configuration)
+        PressContainer(
+            configuration: configuration,
+            focusedScale: focusedScale,
+            cornerRadius: cornerRadius
+        )
     }
 
     private struct PressContainer: View {
@@ -11,6 +18,8 @@ struct CardPressButtonStyle: ButtonStyle {
         @Environment(\.isFocused) private var isFocused
         #endif
         let configuration: Configuration
+        let focusedScale: Double
+        let cornerRadius: Double
 
         var body: some View {
             #if os(tvOS)
@@ -19,17 +28,17 @@ struct CardPressButtonStyle: ButtonStyle {
             } else if configuration.isPressed {
                 0.98
             } else if isFocused {
-                1.04
+                focusedScale
             } else {
                 1.0
             }
 
             configuration.label
-                .scaleEffect(scale)
                 .overlay {
-                    RoundedRectangle(cornerRadius: Theme.cardCornerRadius)
+                    RoundedRectangle(cornerRadius: cornerRadius)
                         .strokeBorder(isFocused ? Color.white.opacity(0.92) : .clear, lineWidth: 3)
                 }
+                .scaleEffect(scale)
                 .shadow(color: isFocused ? .black.opacity(0.55) : .clear, radius: 18, y: 10)
                 .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: isFocused)
                 .animation(reduceMotion ? nil : .snappy(duration: 0.14), value: configuration.isPressed)

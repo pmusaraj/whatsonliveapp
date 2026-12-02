@@ -41,6 +41,30 @@ struct AddXtreamServerView: View {
     }
 
     var body: some View {
+        #if os(tvOS)
+        TVAddXtreamServerView(
+            isEditing: editingServer != nil,
+            sourceKind: $sourceKind,
+            name: $name,
+            baseURL: $baseURL,
+            username: $username,
+            password: $password,
+            colorToken: $colorToken,
+            userAgent: $userAgent,
+            preferredFormat: $preferredFormat,
+            customEPGURL: $customEPGURL,
+            showAdvanced: $showAdvanced,
+            isTesting: isTesting,
+            canSubmit: canSubmit,
+            onCancel: { dismiss() },
+            onSave: saveServer
+        )
+        .interactiveDismissDisabled(isTesting)
+        .alert("Connection Failed", isPresented: $isShowingError) {
+        } message: {
+            Text(errorMessage ?? "Unable to connect.")
+        }
+        #else
         NavigationStack {
             Form {
                 Section("Server Identity") {
@@ -49,9 +73,7 @@ struct AddXtreamServerView: View {
                             Text(kind.displayName).tag(kind)
                         }
                     }
-                    #if !os(tvOS)
                     .pickerStyle(.segmented)
-                    #endif
 
                     TextField(sourceKind == .m3u ? "Playlist Name (e.g. Sports M3U)" : "Server Name (e.g. Main IPTV)", text: $name)
                         .textInputAutocapitalization(.words)
@@ -62,9 +84,7 @@ struct AddXtreamServerView: View {
                                 Button(token.displayName) {
                                     colorToken = token
                                 }
-                                #if !os(tvOS)
                                 .buttonStyle(.plain)
-                                #endif
                                 .labelStyle(.iconOnly)
                                 .frame(width: 26, height: 26)
                                 .background(token.color, in: Circle())
@@ -111,23 +131,11 @@ struct AddXtreamServerView: View {
                     }
                 }
 
-                #if os(tvOS)
-                Section("Advanced") {
-                    Button(showAdvanced ? "Hide Advanced Options" : "Show Advanced Options") {
-                        showAdvanced.toggle()
-                    }
-
-                    if showAdvanced {
-                        advancedFields
-                    }
-                }
-                #else
                 Section {
                     DisclosureGroup("Advanced", isExpanded: $showAdvanced) {
                         advancedFields
                     }
                 }
-                #endif
 
                 Section {
                     Button(action: saveServer) {
@@ -168,8 +176,10 @@ struct AddXtreamServerView: View {
                 Text(errorMessage ?? "Unable to connect.")
             }
         }
+        #endif
     }
 
+    #if !os(tvOS)
     @ViewBuilder
     private var advancedFields: some View {
         if sourceKind == .xtream {
@@ -208,6 +218,7 @@ struct AddXtreamServerView: View {
             .font(.caption)
         }
     }
+    #endif
 
     private func saveServer() {
         isTesting = true

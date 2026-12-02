@@ -11,8 +11,10 @@ struct SettingsView: View {
     @Query(sort: \XtreamServer.createdAt) private var servers: [XtreamServer]
 
     @State private var showingAddServer = false
+    #if !os(tvOS)
     @State private var syncError: String?
     @State private var isShowingSyncError = false
+    #endif
     @State private var totalChannelsByServerID: [UUID: Int] = [:]
     @State private var enabledChannelsByServerID: [UUID: Int] = [:]
 
@@ -30,39 +32,46 @@ struct SettingsView: View {
     var body: some View {
         #if os(tvOS)
         NavigationStack {
-            settingsContent
-                .navigationTitle("Settings")
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Add Server", systemImage: "plus") {
-                            showingAddServer = true
-                        }
-                    }
+            TVSettingsView(
+                servers: servers,
+                totalChannelsByServerID: totalChannelsByServerID,
+                enabledChannelsByServerID: enabledChannelsByServerID,
+                appVersionLabel: appVersionLabel,
+                onAddServer: { showingAddServer = true },
+                onTriggerCloudSync: triggerCloudSync,
+                onRefreshFeed: refreshFeed
+            )
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(for: SettingsRoute.self) { route in
+                switch route {
+                case .preferredRegions:
+                    PreferredRegionsView()
+                case .serverDetail(let serverID):
+                    ServerDetailView(serverID: serverID)
+                case .categories(let serverID):
+                    CategorySelectionView(serverID: serverID)
+                case .diagnostics:
+                    MatchDiagnosticsView()
                 }
-                .navigationDestination(for: SettingsRoute.self) { route in
-                    switch route {
-                    case .preferredRegions:
-                        PreferredRegionsView()
-                    case .serverDetail(let serverID):
-                        ServerDetailView(serverID: serverID)
-                    case .categories(let serverID):
-                        CategorySelectionView(serverID: serverID)
-                    case .diagnostics:
-                        MatchDiagnosticsView()
-                    }
-                }
+            }
+        }
+        .fullScreenCover(isPresented: $showingAddServer) {
+            AddXtreamServerView(editingServer: nil)
+        }
+        .task(id: countsReloadKey) {
+            refreshServerCounts()
         }
         #else
         settingsContent
         #endif
     }
 
+    #if !os(tvOS)
     private var settingsContent: some View {
         @Bindable var bindableAppStore = appStore
         @Bindable var bindableCloudSyncStore = cloudSyncStore
 
         return VStack(spacing: 0) {
-                #if !os(tvOS)
                 EditorialScreenHeader(title: "Settings") {
                     EditorialHeaderIconButton(
                         title: "Add Server",
@@ -70,7 +79,6 @@ struct SettingsView: View {
                         action: { showingAddServer = true }
                     )
                 }
-                #endif
 
                 List {
                     Section("Servers & Playlists") {
@@ -260,6 +268,7 @@ struct SettingsView: View {
                 Text(syncError ?? "")
             }
     }
+    #endif
 
     private func refreshServerCounts() {
         let categories = (try? modelContext.fetch(FetchDescriptor<LiveCategory>())) ?? []
@@ -285,6 +294,7 @@ struct SettingsView: View {
         enabledChannelsByServerID = enabledTotals
     }
 
+    #if !os(tvOS)
     private func syncServer(_ server: XtreamServer) {
         Task {
             do {
@@ -295,6 +305,7 @@ struct SettingsView: View {
             }
         }
     }
+    #endif
 
     private func triggerCloudSync() {
         Task {

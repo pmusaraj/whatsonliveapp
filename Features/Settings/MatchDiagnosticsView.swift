@@ -33,6 +33,26 @@ struct MatchDiagnosticsView: View {
     }
 
     var body: some View {
+        #if os(tvOS)
+        TVMatchDiagnosticsView(
+            enabledChannelsCount: enabledChannelsCount,
+            totalChannelsCount: channels.count,
+            recognizedNetworksCount: recognizedNetworksCount,
+            matchedEventsCount: matchedEventsCount,
+            totalEventsCount: sportsGridStore.events.count,
+            rows: rows,
+            isRecomputing: isRecomputing,
+            onReNormalize: {
+                Task {
+                    await reNormalizeAndRefresh()
+                }
+            }
+        )
+        .toolbar(.hidden, for: .navigationBar)
+        .task {
+            recomputeDiagnostics()
+        }
+        #else
         List {
             Section("Overview") {
                 LabeledContent("Enabled Channels", value: "\(enabledChannelsCount) / \(channels.count)")
@@ -85,6 +105,7 @@ struct MatchDiagnosticsView: View {
         .task {
             recomputeDiagnostics()
         }
+        #endif
     }
 
     private func reNormalizeAndRefresh() async {

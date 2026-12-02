@@ -117,6 +117,49 @@ struct PPVChannelsView: View {
                     }
                 }
             } else {
+                #if os(tvOS)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        if !activeEventEntries.isEmpty {
+                            Text("Active Events (\(activeEventEntries.count))")
+                                .font(.subheadline)
+                                .bold()
+                                .foregroundStyle(Theme.textSecondary)
+                                .padding(.top, 4)
+
+                            ForEach(activeEventEntries) { entry in
+                                PPVChannelProbeRow(
+                                    channel: entry.channel,
+                                    parsedTitle: entry.extracted?.title,
+                                    liveEPGTitle: probedTitlesByChannelID[entry.id] ?? entry.liveEPGTitle,
+                                    onPlay: { playEntry(id: entry.id) },
+                                    onToggleFavorite: { toggleFavorite(entryID: entry.id) }
+                                )
+                            }
+                        }
+
+                        ForEach(groupedUnresolvedEntries, id: \.group) { section in
+                            Text("\(section.group) (\(section.items.count))")
+                                .font(.subheadline)
+                                .bold()
+                                .foregroundStyle(Theme.textSecondary)
+                                .padding(.top, 8)
+
+                            ForEach(section.items) { entry in
+                                PPVChannelProbeRow(
+                                    channel: entry.channel,
+                                    parsedTitle: entry.extracted?.title,
+                                    liveEPGTitle: probedTitlesByChannelID[entry.id] ?? entry.liveEPGTitle,
+                                    onPlay: { playEntry(id: entry.id) },
+                                    onToggleFavorite: { toggleFavorite(entryID: entry.id) }
+                                )
+                            }
+                        }
+                    }
+                    .padding(.horizontal, Theme.screenPadding)
+                    .padding(.vertical, 12)
+                }
+                #else
                 List {
                     if !activeEventEntries.isEmpty {
                         Section("Active Events (\(activeEventEntries.count))") {
@@ -150,6 +193,7 @@ struct PPVChannelsView: View {
                 }
                 .platformGroupedListStyle()
                 .platformHideScrollBackground()
+                #endif
             }
         }
         .background(Theme.canvasBackground)
@@ -230,11 +274,15 @@ struct PPVChannelsView: View {
             guard isPPV else { continue }
 
             let server = serverMap[channel.serverID]
-            let strippedEPG = HeyWhatsOnClient.stripProviderPrefix(from: channel.epgChannelID)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            let epgKey = "\(channel.serverID.uuidString):\(strippedEPG)"
-            let liveTitle = strippedEPG.isEmpty ? nil : epgMap[epgKey]?.first(where: { $0.isLive(at: now) })?.title
+            let localPrograms = ChannelScheduleMatcher.localEPGPrograms(
+                serverID: channel.serverID,
+                epgChannelID: channel.epgChannelID,
+                resolvedEPGChannelID: channel.resolvedEPGChannelID,
+                normalizedName: channel.normalizedName,
+                region: channel.region,
+                in: epgMap
+            )
+            let liveTitle = localPrograms.first(where: { $0.isLive(at: now) })?.title
             let extracted = PPVChannelClassifier.extractEventInfo(
                 from: channel.name,
                 categoryName: channel.categoryName

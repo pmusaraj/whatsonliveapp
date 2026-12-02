@@ -439,11 +439,11 @@ private struct TVVideoPreviewButtonStyle: ButtonStyle {
             }
 
             configuration.label
-                .scaleEffect(scale)
                 .overlay {
                     RoundedRectangle(cornerRadius: Theme.cardCornerRadius)
                         .strokeBorder(isFocused ? Color.white : .clear, lineWidth: 4)
                 }
+                .scaleEffect(scale)
                 .shadow(color: isFocused ? .black.opacity(0.65) : .clear, radius: 22, y: 12)
                 .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: isFocused)
                 .animation(reduceMotion ? nil : .snappy(duration: 0.12), value: configuration.isPressed)

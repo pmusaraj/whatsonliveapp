@@ -264,11 +264,11 @@ private struct PlayerCircleFocusStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .scaleEffect(configuration.isPressed ? 0.94 : (isFocused ? 1.14 : 1.0))
                 .overlay {
                     Circle()
                         .strokeBorder(isFocused ? Color.white : .clear, lineWidth: 3)
                 }
+                .scaleEffect(configuration.isPressed ? 0.94 : (isFocused ? 1.14 : 1.0))
                 .animation(.snappy(duration: 0.16), value: isFocused)
         }
     }

@@ -3,42 +3,32 @@ import SwiftUI
 struct PreferredRegionsView: View {
     @Environment(AppStore.self) private var appStore
 
+    #if !os(tvOS)
     private var inactiveRegions: [BroadcastRegion] {
         BroadcastRegion.priorityRegions.filter { !appStore.preferredRegions.contains($0) }
     }
+    #endif
 
     var body: some View {
+        #if os(tvOS)
+        TVPreferredRegionsView()
+            .toolbar(.hidden, for: .navigationBar)
+        #else
         List {
             Section {
-                ForEach(Array(appStore.preferredRegions.enumerated()), id: \.element.id) { index, region in
+                ForEach(appStore.preferredRegions) { region in
                     HStack {
                         TagPillView(title: region.shortLabel)
                         Text(region.displayName)
                             .foregroundStyle(Theme.textPrimary)
                         Spacer()
-                        #if os(tvOS)
-                        if index > 0 {
-                            Button("Move \(region.displayName) Up", systemImage: "arrow.up") {
-                                appStore.moveRegions(from: IndexSet(integer: index), to: index - 1)
-                            }
-                            .labelStyle(.iconOnly)
-                        }
-                        if index < appStore.preferredRegions.count - 1 {
-                            Button("Move \(region.displayName) Down", systemImage: "arrow.down") {
-                                appStore.moveRegions(from: IndexSet(integer: index), to: index + 1)
-                            }
-                            .labelStyle(.iconOnly)
-                        }
-                        #endif
                         if appStore.preferredRegions.count > 1 {
                             Button("Remove \(region.displayName)", systemImage: "minus.circle.fill") {
                                 appStore.toggleRegion(region)
                             }
                             .labelStyle(.iconOnly)
                             .foregroundStyle(Theme.liveRed)
-                            #if !os(tvOS)
                             .buttonStyle(.plain)
-                            #endif
                         }
                     }
                     .listRowBackground(Theme.surfacePrimary)
@@ -77,7 +67,6 @@ struct PreferredRegionsView: View {
         .background(Theme.canvasBackground)
         .navigationTitle("Preferred Regions")
         .platformVisibleNavigationBar()
-        #if !os(tvOS)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 EditButton()

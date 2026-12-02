@@ -63,7 +63,7 @@ struct FavoriteGuideTimelineRow: View {
                             .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
                     }
                 }
-                .buttonStyle(CardPressButtonStyle())
+                .buttonStyle(CardPressButtonStyle(focusedScale: 1.015, cornerRadius: 8))
                 .offset(x: startX + 2)
             } else {
                 ForEach(blocks, id: \.program.id) { item in
@@ -111,7 +111,7 @@ struct FavoriteGuideTimelineRow: View {
                                 )
                         }
                     }
-                    .buttonStyle(CardPressButtonStyle())
+                    .buttonStyle(CardPressButtonStyle(focusedScale: 1.015, cornerRadius: 8))
                     .offset(x: item.x + 2)
                 }
             }

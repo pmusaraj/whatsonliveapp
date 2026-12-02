@@ -23,11 +23,11 @@ struct TVPillFocusButtonStyle: ButtonStyle {
             }
 
             configuration.label
-                .scaleEffect(scale)
                 .overlay {
                     Capsule()
                         .strokeBorder(isFocused ? Color.white : .clear, lineWidth: 3)
                 }
+                .scaleEffect(scale)
                 .shadow(color: isFocused ? .black.opacity(0.55) : .clear, radius: 14, y: 8)
                 .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: isFocused)
                 .animation(reduceMotion ? nil : .snappy(duration: 0.12), value: configuration.isPressed)

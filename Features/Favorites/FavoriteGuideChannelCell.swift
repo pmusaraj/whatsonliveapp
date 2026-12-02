@@ -48,7 +48,7 @@ struct FavoriteGuideChannelCell: View {
             .background(Theme.surfacePrimary)
             .contentShape(.rect)
         }
-        .buttonStyle(CardPressButtonStyle())
+        .buttonStyle(CardPressButtonStyle(focusedScale: 1.015, cornerRadius: 0))
         .overlay(alignment: .trailing) {
             Rectangle()
                 .fill(Theme.borderHairline)

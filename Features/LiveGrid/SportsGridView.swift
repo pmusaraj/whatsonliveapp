@@ -21,7 +21,7 @@ struct SportsGridView: View {
                     WatchEventView(initialEvent: event)
                 }
         }
-        .sheet(isPresented: $showingAddServer) {
+        .fullScreenCover(isPresented: $showingAddServer) {
             AddXtreamServerView(editingServer: nil)
         }
         #else

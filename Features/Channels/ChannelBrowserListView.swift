@@ -8,6 +8,25 @@ struct ChannelBrowserListView: View {
     let onRowAppear: (String) -> Void
 
     var body: some View {
+        #if os(tvOS)
+        ScrollView {
+            LazyVStack(spacing: 12) {
+                ForEach(items) { item in
+                    ChannelBrowserRow(
+                        item: item,
+                        onPlay: { onPlay(item) },
+                        onInspect: { onInspect(item) },
+                        onToggleFavorite: { onToggleFavorite(item) }
+                    )
+                    .onAppear {
+                        onRowAppear(item.id)
+                    }
+                }
+            }
+            .padding(.horizontal, Theme.screenPadding)
+            .padding(.vertical, 12)
+        }
+        #else
         List(items) { item in
             ChannelBrowserRow(
                 item: item,
@@ -23,5 +42,6 @@ struct ChannelBrowserListView: View {
         .platformGroupedListStyle()
         .platformHideScrollBackground()
         .platformCompactListTopMargin()
+        #endif
     }
 }

@@ -49,11 +49,17 @@ struct ChannelBrowserRow: View {
                     }
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .contentShape(.rect)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.surfacePrimary, in: .rect(cornerRadius: Theme.cardCornerRadius))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.cardCornerRadius)
+                    .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
+            }
+            .contentShape(.rect(cornerRadius: Theme.cardCornerRadius))
         }
-        .buttonStyle(CardPressButtonStyle())
+        .buttonStyle(CardPressButtonStyle(focusedScale: 1.015))
         .contextMenu {
             Button("Watch Now", systemImage: "play.fill", action: onPlay)
             Button(

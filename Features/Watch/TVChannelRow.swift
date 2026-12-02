@@ -107,7 +107,7 @@ struct TVChannelRow: View {
             }
             .contentShape(.rect)
         }
-        .buttonStyle(CardPressButtonStyle())
+        .buttonStyle(CardPressButtonStyle(focusedScale: 1.015))
         .contextMenu {
             if let onWatchFullscreen {
                 Button("Watch Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right", action: onWatchFullscreen)
