@@ -83,6 +83,10 @@ final class XtreamServer {
         set { preferredFormatRaw = newValue.rawValue }
     }
 
+    var hasEPGSource: Bool {
+        sourceKind == .xtream || !customEPGURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func toSummary() -> ServerSummary {
         ServerSummary(
             id: id,

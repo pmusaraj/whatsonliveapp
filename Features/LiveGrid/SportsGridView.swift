@@ -201,6 +201,7 @@ struct SportsGridView: View {
                                         events: liveEvents,
                                         matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
                                         isResolvingChannels: sportsGridStore.isResolvingChannels,
+                                        resolvedEventIDs: sportsGridStore.resolvedEventIDs,
                                         now: now
                                     )
                                 }
@@ -212,6 +213,7 @@ struct SportsGridView: View {
                                         events: soonEvents,
                                         matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
                                         isResolvingChannels: sportsGridStore.isResolvingChannels,
+                                        resolvedEventIDs: sportsGridStore.resolvedEventIDs,
                                         now: now
                                     )
                                 }
@@ -223,6 +225,7 @@ struct SportsGridView: View {
                                         events: laterEvents,
                                         matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
                                         isResolvingChannels: sportsGridStore.isResolvingChannels,
+                                        resolvedEventIDs: sportsGridStore.resolvedEventIDs,
                                         now: now
                                     )
                                 }
@@ -238,6 +241,7 @@ struct SportsGridView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .platformVisibleScrollBackground()
+                    .platformTabBarBottomClearance()
                     .platformRefreshable {
                         await reloadFeed(force: true)
                     }
@@ -251,23 +255,6 @@ struct SportsGridView: View {
     private var tvUtilityControls: some View {
         HStack(spacing: 8) {
             if !servers.isEmpty {
-                NavigationLink {
-                    PPVChannelsView()
-                } label: {
-                    Label("PPV", systemImage: "ticket")
-                        .font(.subheadline)
-                        .foregroundStyle(Theme.textPrimary)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .frame(minHeight: 48)
-                        .background(Theme.surfacePrimary, in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
-                        }
-                }
-                .buttonStyle(TVPillFocusButtonStyle())
-
                 Button {
                     appStore.watchableOnly.toggle()
                 } label: {

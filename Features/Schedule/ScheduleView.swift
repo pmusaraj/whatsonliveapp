@@ -187,6 +187,7 @@ struct ScheduleView: View {
                             .platformGroupedListStyle()
                             .platformHideScrollBackground()
                             .platformCompactListTopMargin()
+                            .platformTabBarBottomClearance()
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

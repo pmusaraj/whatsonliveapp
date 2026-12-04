@@ -112,7 +112,10 @@ struct TVWatchEventView: View {
 
             if playerStore.activeChannel != nil {
                 if !playerStore.isFullscreen {
-                    VideoRenderContainerView(renderView: playerStore.renderView)
+                    VideoRenderContainerView(
+                        renderView: playerStore.renderView,
+                        onAttachedToWindow: { playerStore.handleRenderSurfaceAttached() }
+                    )
                 }
 
                 previewStatusOverlay
@@ -173,7 +176,7 @@ struct TVWatchEventView: View {
                 } description: {
                     Text("Select to open Settings and connect an Xtream server.")
                 }
-            } else if matchedChannels.isEmpty && sportsGridStore.isResolvingChannels {
+            } else if matchedChannels.isEmpty && sportsGridStore.isResolvingChannels(for: event.id) {
                 ProgressView()
                     .tint(.white)
             } else if !matchedChannels.isEmpty {
@@ -219,9 +222,9 @@ struct TVWatchEventView: View {
             .padding(18)
             .background(.ultraThinMaterial, in: .rect(cornerRadius: 14))
 
-        case .failed(let message):
+        case .failed(let message, let kind):
             VStack(spacing: 8) {
-                Label("Stream Unavailable", systemImage: "exclamationmark.triangle.fill")
+                Label(kind.alertTitle, systemImage: kind.symbolName)
                     .font(.headline)
                     .foregroundStyle(Theme.warningAmber)
 
@@ -229,7 +232,7 @@ struct TVWatchEventView: View {
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.85))
                     .multilineTextAlignment(.center)
-                    .lineLimit(2)
+                    .lineLimit(3)
             }
             .padding(20)
             .background(Theme.surfacePrimary.opacity(0.92), in: .rect(cornerRadius: 14))
@@ -344,7 +347,7 @@ struct TVWatchEventView: View {
             }
 
             if filteredChannels.isEmpty {
-                if matchedChannels.isEmpty && hasConfiguredServers && sportsGridStore.isResolvingChannels {
+                if matchedChannels.isEmpty && hasConfiguredServers && sportsGridStore.isResolvingChannels(for: event.id) {
                     ProgressView()
                         .tint(.white)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

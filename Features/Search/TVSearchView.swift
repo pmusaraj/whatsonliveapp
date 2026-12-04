@@ -53,7 +53,7 @@ struct TVSearchView: View {
                         ContentUnavailableView {
                             Label("Search Sports & Channels", systemImage: "magnifyingglass")
                         } description: {
-                            Text("Find live matches, teams, leagues, PPV events, or channels.")
+                            Text("Find live matches, teams, leagues, or channels.")
                         }
                     } else if matchingEvents.isEmpty && matchingChannels.isEmpty {
                         ContentUnavailableView.search(text: searchText)
@@ -67,6 +67,7 @@ struct TVSearchView: View {
                                         events: matchingEvents,
                                         matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
                                         isResolvingChannels: sportsGridStore.isResolvingChannels,
+                                        resolvedEventIDs: sportsGridStore.resolvedEventIDs,
                                         now: now
                                     )
                                 }

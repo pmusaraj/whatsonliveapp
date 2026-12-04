@@ -173,17 +173,11 @@ struct SettingsView: View {
                         Toggle("Hardware Deinterlacing", isOn: $bindableAppStore.hardwareDeinterlace)
                             .tint(Theme.statusGreen)
                             .listRowBackground(Theme.surfacePrimary)
-
-                        #if !os(tvOS)
-                        Toggle("Auto Picture in Picture", isOn: $bindableAppStore.backgroundPiPEnabled)
-                            .tint(Theme.statusGreen)
-                            .listRowBackground(Theme.surfacePrimary)
-                        #endif
                     } header: {
                         Text("Playback")
                     } footer: {
                         #if !os(tvOS)
-                        Text("Automatically starts Picture in Picture when minimizing the app during HLS playback with Native AVPlayer (falls back to VLC if needed).")
+                        Text("Automatically moves playback into Picture in Picture when minimizing or backgrounding the app.")
                         #endif
                     }
 
@@ -254,6 +248,7 @@ struct SettingsView: View {
                 .platformGroupedListStyle()
                 .platformHideScrollBackground()
                 .platformCompactListTopMargin()
+                .platformTabBarBottomClearance()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(Theme.canvasBackground)

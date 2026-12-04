@@ -6,6 +6,8 @@ struct FavoriteGuideTimelineRow: View {
     let now: Date
     let onSelectProgram: (GuideProgram) -> Void
     let onPlayChannel: () -> Void
+    var onInspectChannel: () -> Void = {}
+    var onRemoveFavorite: () -> Void = {}
 
     private var positionedPrograms: [(program: GuideProgram, x: Double, width: Double)] {
         row.programs.compactMap { program in
@@ -31,8 +33,7 @@ struct FavoriteGuideTimelineRow: View {
             }
 
             if blocks.isEmpty {
-                let startX = min(max(metrics.xOffset(for: now) - 4, 0), max(metrics.totalWidth - metrics.slotWidth * 2, 0))
-                let fallbackWidth = min(metrics.slotWidth * 4, max(metrics.totalWidth - startX, metrics.slotWidth * 2))
+                let fallbackFrame = metrics.noDataFrame
 
                 Button(action: onPlayChannel) {
                     Text("No data")
@@ -41,7 +42,7 @@ struct FavoriteGuideTimelineRow: View {
                         .foregroundStyle(Theme.textTertiary)
                         .lineLimit(1)
                         .padding(.horizontal, 10)
-                        .frame(width: max(fallbackWidth - 4, 48), height: metrics.rowHeight - 8, alignment: .leading)
+                        .frame(width: max(fallbackFrame.width - 4, 48), height: metrics.rowHeight - 8, alignment: .leading)
                         .background(Theme.surfacePrimary.opacity(0.6), in: .rect(cornerRadius: 8))
                         .overlay {
                             RoundedRectangle(cornerRadius: 8)
@@ -50,7 +51,10 @@ struct FavoriteGuideTimelineRow: View {
                 }
                 .accessibilityLabel("Watch \(row.channel.name)")
                 .buttonStyle(CardPressButtonStyle(focusedScale: 1.015, cornerRadius: 8))
-                .offset(x: startX + 2)
+                .offset(x: fallbackFrame.x + 2)
+                .contextMenu {
+                    rowContextMenu
+                }
             } else {
                 ForEach(blocks, id: \.program.id) { item in
                     let isLive = item.program.isLive(at: now)
@@ -99,6 +103,9 @@ struct FavoriteGuideTimelineRow: View {
                     }
                     .buttonStyle(CardPressButtonStyle(focusedScale: 1.015, cornerRadius: 8))
                     .offset(x: item.x + 2)
+                    .contextMenu {
+                        rowContextMenu
+                    }
                 }
             }
 
@@ -114,5 +121,12 @@ struct FavoriteGuideTimelineRow: View {
                 .fill(Theme.subtleDivider)
                 .frame(height: 0.5)
         }
+    }
+
+    @ViewBuilder
+    private var rowContextMenu: some View {
+        Button("Watch Now", systemImage: "play.fill", action: onPlayChannel)
+        Button("Channel Info", systemImage: "info.circle", action: onInspectChannel)
+        Button("Remove from Favorites", systemImage: "star.slash", role: .destructive, action: onRemoveFavorite)
     }
 }

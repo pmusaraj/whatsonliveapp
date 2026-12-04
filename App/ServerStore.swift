@@ -5,9 +5,9 @@ import SwiftData
 @Observable
 @MainActor
 final class ServerStore {
-    private let xtreamClient = XtreamClient()
-    private let m3uClient = M3UClient()
-    private let xmltvParser = XMLTVParser()
+    private let xtreamClient: XtreamClient
+    private let m3uClient: M3UClient
+    private let xmltvParser: XMLTVParser
 
     var syncingServerIDs: Set<UUID> = []
     var epgSyncingServerIDs: Set<UUID> = []
@@ -20,11 +20,24 @@ final class ServerStore {
 
     @ObservationIgnored var pendingSyncedEnabledCategoryIDs: [UUID: Set<String>] = [:]
     @ObservationIgnored var pendingSyncedFavoriteStreamIDs: [UUID: Set<Int>] = [:]
+    @ObservationIgnored private var isAutoRefreshing = false
+    @ObservationIgnored private var lastAutoCatalogFailureByServerID: [UUID: Date] = [:]
+    @ObservationIgnored private var lastAutoEPGFailureByServerID: [UUID: Date] = [:]
 
     @ObservationIgnored var onServerSaved: ((UUID) -> Void)?
     @ObservationIgnored var onServerDeleted: ((XtreamServer) -> Void)?
     @ObservationIgnored var onCategoriesChanged: ((UUID) -> Void)?
     @ObservationIgnored var onFavoritesChanged: ((UUID) -> Void)?
+
+    init(
+        xtreamClient: XtreamClient = XtreamClient(),
+        m3uClient: M3UClient = M3UClient(),
+        xmltvParser: XMLTVParser = XMLTVParser()
+    ) {
+        self.xtreamClient = xtreamClient
+        self.m3uClient = m3uClient
+        self.xmltvParser = xmltvParser
+    }
 
     func isSyncing(_ serverID: UUID) -> Bool {
         syncingServerIDs.contains(serverID)
@@ -186,6 +199,8 @@ final class ServerStore {
             server.serverTimezone = accountInfo.serverTimezone
 
             try modelContext.save()
+            lastAutoCatalogFailureByServerID.removeValue(forKey: server.id)
+            lastAutoEPGFailureByServerID.removeValue(forKey: server.id)
             onServerSaved?(server.id)
             try await syncServer(server, modelContext: modelContext)
 
@@ -211,6 +226,8 @@ final class ServerStore {
             server.serverTimezone = ""
 
             try modelContext.save()
+            lastAutoCatalogFailureByServerID.removeValue(forKey: server.id)
+            lastAutoEPGFailureByServerID.removeValue(forKey: server.id)
             onServerSaved?(server.id)
             try applyM3UPlaylist(playlist, to: server, modelContext: modelContext)
         }
@@ -218,6 +235,7 @@ final class ServerStore {
 
     func syncServer(_ server: XtreamServer, modelContext: ModelContext) async throws {
         let serverID = server.id
+        guard !syncingServerIDs.contains(serverID) else { return }
         let baseURL = server.baseURL
         let username = server.username
         let password = server.password
@@ -249,13 +267,14 @@ final class ServerStore {
                 )
 
                 let (accountInfo, remoteCategories, remoteStreams) = try await (accountTask, categoriesTask, streamsTask)
+                guard let liveServer = fetchServer(id: serverID, modelContext: modelContext) else { return }
 
-                server.accountStatus = accountInfo.status
-                server.expirationDate = accountInfo.expirationDate
-                server.activeConnections = accountInfo.activeConnections
-                server.maxConnections = accountInfo.maxConnections
-                server.allowedFormatsCSV = accountInfo.allowedFormats.joined(separator: ",")
-                server.serverTimezone = accountInfo.serverTimezone
+                liveServer.accountStatus = accountInfo.status
+                liveServer.expirationDate = accountInfo.expirationDate
+                liveServer.activeConnections = accountInfo.activeConnections
+                liveServer.maxConnections = accountInfo.maxConnections
+                liveServer.allowedFormatsCSV = accountInfo.allowedFormats.joined(separator: ",")
+                liveServer.serverTimezone = accountInfo.serverTimezone
 
                 let rawCategories = remoteCategories.map {
                     RawCatalogCategory(id: $0.categoryID.value, name: $0.categoryName)
@@ -272,7 +291,7 @@ final class ServerStore {
                     )
                 }
                 try replaceCatalog(
-                    for: server,
+                    for: liveServer,
                     categories: rawCategories,
                     channels: rawChannels,
                     autoEnableAllIfNoSports: false,
@@ -281,13 +300,15 @@ final class ServerStore {
 
             case .m3u:
                 let playlist = try await m3uClient.fetchPlaylist(from: baseURL, userAgent: userAgent)
-                if server.customEPGURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                guard let liveServer = fetchServer(id: serverID, modelContext: modelContext) else { return }
+                if liveServer.customEPGURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                    let detectedEPG = playlist.epgURL {
-                    server.customEPGURL = detectedEPG
+                    liveServer.customEPGURL = detectedEPG
                 }
-                server.accountStatus = "Active"
-                try applyM3UPlaylist(playlist, to: server, modelContext: modelContext)
+                liveServer.accountStatus = "Active"
+                try applyM3UPlaylist(playlist, to: liveServer, modelContext: modelContext)
             }
+            lastAutoCatalogFailureByServerID.removeValue(forKey: serverID)
         } catch {
             lastErrorMessage = error.localizedDescription
             throw error
@@ -343,13 +364,16 @@ final class ServerStore {
             predicate: #Predicate { $0.serverID == serverID }
         )
         let existingCategories = try modelContext.fetch(existingCategoriesDescriptor)
-        let existingEnabledByCategoryID = Dictionary(
-            uniqueKeysWithValues: existingCategories.map { ($0.categoryID, $0.isEnabled) }
-        )
-        let syncedEnabledCategories = pendingSyncedEnabledCategoryIDs.removeValue(forKey: serverID)
+        var existingCategoriesByID: [String: LiveCategory] = [:]
         for category in existingCategories {
-            modelContext.delete(category)
+            if existingCategoriesByID[category.categoryID] == nil {
+                existingCategoriesByID[category.categoryID] = category
+            } else {
+                modelContext.delete(category)
+            }
         }
+        let existingEnabledByCategoryID = existingCategoriesByID.mapValues(\.isEnabled)
+        let syncedEnabledCategories = pendingSyncedEnabledCategoryIDs.removeValue(forKey: serverID)
 
         let isInitialSync = existingEnabledByCategoryID.isEmpty && syncedEnabledCategories == nil
         let anySportsDetected = rawCategories.contains {
@@ -357,39 +381,55 @@ final class ServerStore {
         }
         let enableAllOnInitialM3U = autoEnableAllIfNoSports && isInitialSync && !anySportsDetected
 
+        var seenCategoryIDs = Set<String>()
         var categoryNameByID: [String: String] = [:]
         for item in rawCategories {
+            guard seenCategoryIDs.insert(item.id).inserted else { continue }
             categoryNameByID[item.id] = item.name
             let detectedSports = SportsCategoryDetector.isSportsOrTargetBroadcastCategory(item.name)
             let wasEnabled = existingEnabledByCategoryID[item.id]
             let isEnabled = enableAllOnInitialM3U
                 ? true
                 : (syncedEnabledCategories.map { $0.contains(item.id) } ?? (wasEnabled ?? detectedSports))
-            let category = LiveCategory(
-                serverID: serverID,
-                categoryID: item.id,
-                name: item.name,
-                isSportsDetected: detectedSports,
-                isEnabled: isEnabled
-            )
-            modelContext.insert(category)
+            if let existingCategory = existingCategoriesByID.removeValue(forKey: item.id) {
+                existingCategory.name = item.name
+                existingCategory.isSportsDetected = detectedSports
+                existingCategory.isEnabled = isEnabled
+            } else {
+                let category = LiveCategory(
+                    serverID: serverID,
+                    categoryID: item.id,
+                    name: item.name,
+                    isSportsDetected: detectedSports,
+                    isEnabled: isEnabled
+                )
+                modelContext.insert(category)
+            }
+        }
+        for staleCategory in existingCategoriesByID.values {
+            modelContext.delete(staleCategory)
         }
 
         let existingChannelsDescriptor = FetchDescriptor<LiveChannel>(
             predicate: #Predicate { $0.serverID == serverID }
         )
         let existingChannels = try modelContext.fetch(existingChannelsDescriptor)
+        var existingChannelsByStreamID: [Int: LiveChannel] = [:]
+        for channel in existingChannels {
+            if existingChannelsByStreamID[channel.streamID] == nil {
+                existingChannelsByStreamID[channel.streamID] = channel
+            } else {
+                modelContext.delete(channel)
+            }
+        }
         let syncedFavorites = pendingSyncedFavoriteStreamIDs.removeValue(forKey: serverID) ?? []
-        let favoriteStreamIDs = Set(existingChannels.filter(\.isFavorite).map(\.streamID)).union(syncedFavorites)
+        let favoriteStreamIDs = Set(existingChannelsByStreamID.values.filter(\.isFavorite).map(\.streamID)).union(syncedFavorites)
         let resolvedEPGIDByStreamID: [Int: String] = Dictionary(
-            existingChannels.compactMap { channel in
+            existingChannelsByStreamID.values.compactMap { channel in
                 channel.resolvedEPGChannelID.isEmpty ? nil : (channel.streamID, channel.resolvedEPGChannelID)
             },
             uniquingKeysWith: { first, _ in first }
         )
-        for channel in existingChannels {
-            modelContext.delete(channel)
-        }
 
         var insertedStreamIDs = Set<Int>()
         for item in rawChannels {
@@ -399,29 +439,54 @@ final class ServerStore {
                 name: item.name,
                 categoryName: catName
             )
+            let isFavorite = favoriteStreamIDs.contains(item.streamID)
+            let resolvedEPGID = resolvedEPGIDByStreamID[item.streamID] ?? ""
 
-            let channel = LiveChannel(
-                serverID: serverID,
-                streamID: item.streamID,
-                name: item.name,
-                normalizedName: normalized.cleanedName,
-                canonicalNetworkID: normalized.canonicalNetworkID,
-                region: normalized.region,
-                resolutionTier: normalized.resolutionTier,
-                fpsHint: normalized.fpsHint,
-                isRaw: normalized.isRaw,
-                isBackup: normalized.isBackup,
-                isEventChannel: normalized.isEventChannel,
-                categoryID: item.categoryID,
-                categoryName: catName,
-                epgChannelID: item.epgChannelID,
-                iconURL: item.iconURL,
-                isFavorite: favoriteStreamIDs.contains(item.streamID),
-                directStreamURL: item.directStreamURL,
-                streamUserAgent: item.streamUserAgent,
-                resolvedEPGChannelID: resolvedEPGIDByStreamID[item.streamID] ?? ""
-            )
-            modelContext.insert(channel)
+            if let existingChannel = existingChannelsByStreamID.removeValue(forKey: item.streamID) {
+                existingChannel.name = item.name
+                existingChannel.normalizedName = normalized.cleanedName
+                existingChannel.canonicalNetworkID = normalized.canonicalNetworkID
+                existingChannel.regionRaw = normalized.region.rawValue
+                existingChannel.resolutionTierRaw = normalized.resolutionTier.rawValue
+                existingChannel.fpsHint = normalized.fpsHint
+                existingChannel.isRaw = normalized.isRaw
+                existingChannel.isBackup = normalized.isBackup
+                existingChannel.isEventChannel = normalized.isEventChannel
+                existingChannel.categoryID = item.categoryID
+                existingChannel.categoryName = catName
+                existingChannel.epgChannelID = item.epgChannelID
+                existingChannel.iconURL = item.iconURL
+                existingChannel.isFavorite = isFavorite
+                existingChannel.directStreamURL = item.directStreamURL
+                existingChannel.streamUserAgent = item.streamUserAgent
+                existingChannel.resolvedEPGChannelID = resolvedEPGID
+            } else {
+                let channel = LiveChannel(
+                    serverID: serverID,
+                    streamID: item.streamID,
+                    name: item.name,
+                    normalizedName: normalized.cleanedName,
+                    canonicalNetworkID: normalized.canonicalNetworkID,
+                    region: normalized.region,
+                    resolutionTier: normalized.resolutionTier,
+                    fpsHint: normalized.fpsHint,
+                    isRaw: normalized.isRaw,
+                    isBackup: normalized.isBackup,
+                    isEventChannel: normalized.isEventChannel,
+                    categoryID: item.categoryID,
+                    categoryName: catName,
+                    epgChannelID: item.epgChannelID,
+                    iconURL: item.iconURL,
+                    isFavorite: isFavorite,
+                    directStreamURL: item.directStreamURL,
+                    streamUserAgent: item.streamUserAgent,
+                    resolvedEPGChannelID: resolvedEPGID
+                )
+                modelContext.insert(channel)
+            }
+        }
+        for staleChannel in existingChannelsByStreamID.values {
+            modelContext.delete(staleChannel)
         }
 
         server.lastSyncedAt = .now
@@ -602,6 +667,8 @@ final class ServerStore {
                 offsetMinutes: offsetMinutes
             )
 
+            guard let liveServer = fetchServer(id: serverID, modelContext: modelContext) else { return 0 }
+
             let existingDescriptor = FetchDescriptor<EPGProgram>(
                 predicate: #Predicate { $0.serverID == serverID }
             )
@@ -625,12 +692,16 @@ final class ServerStore {
                 modelContext.insert(record)
             }
 
-            for channel in serverChannels {
+            let liveChannels = (try? modelContext.fetch(
+                FetchDescriptor<LiveChannel>(predicate: #Predicate { $0.serverID == serverID })
+            )) ?? []
+            for channel in liveChannels {
                 channel.resolvedEPGChannelID = parseResult.matchedEPGIDByChannelID[channel.id] ?? ""
             }
 
-            server.lastEPGSyncedAt = .now
+            liveServer.lastEPGSyncedAt = .now
             try modelContext.save()
+            lastAutoEPGFailureByServerID.removeValue(forKey: serverID)
             epgRevision += 1
             matchingRevision += 1
             return parseResult.programs.count
@@ -638,6 +709,76 @@ final class ServerStore {
             lastErrorMessage = error.localizedDescription
             throw error
         }
+    }
+
+    /// Refreshes stale channel catalogs and EPG guides (> 12h old by default), syncing catalogs before EPGs per server.
+    @discardableResult
+    func refreshStaleDataIfNeeded(
+        modelContext: ModelContext,
+        policy: AutoRefreshPolicy = AutoRefreshPolicy(),
+        now: Date = .now
+    ) async -> StaleRefreshSummary {
+        var summary = StaleRefreshSummary()
+        guard !isAutoRefreshing else { return summary }
+        isAutoRefreshing = true
+        defer { isAutoRefreshing = false }
+
+        let serverDescriptor = FetchDescriptor<XtreamServer>(
+            sortBy: [SortDescriptor(\.createdAt)]
+        )
+        let serverIDs = ((try? modelContext.fetch(serverDescriptor)) ?? []).map(\.id)
+
+        for serverID in serverIDs {
+            guard !Task.isCancelled else { break }
+            guard let server = fetchServer(id: serverID, modelContext: modelContext) else { continue }
+
+            if !isSyncing(serverID),
+               policy.shouldRefreshCatalog(
+                   lastSyncedAt: server.lastSyncedAt,
+                   lastAttemptAt: lastAutoCatalogFailureByServerID[serverID],
+                   now: now
+               ) {
+                do {
+                    try await syncServer(server, modelContext: modelContext)
+                    lastAutoCatalogFailureByServerID.removeValue(forKey: serverID)
+                    summary.refreshedCatalogServerIDs.append(serverID)
+                } catch is CancellationError {
+                    break
+                } catch let urlError as URLError where urlError.code == .cancelled {
+                    break
+                } catch {
+                    lastAutoCatalogFailureByServerID[serverID] = now
+                    summary.failedCatalogServerIDs.append(serverID)
+                }
+            }
+
+            guard !Task.isCancelled else { break }
+            guard let refreshedServer = fetchServer(id: serverID, modelContext: modelContext) else { continue }
+
+            if !isSyncingEPG(serverID),
+               policy.shouldRefreshEPG(
+                   hasSyncedCatalog: refreshedServer.lastSyncedAt != nil,
+                   hasEPGSource: refreshedServer.hasEPGSource,
+                   lastEPGSyncedAt: refreshedServer.lastEPGSyncedAt,
+                   lastAttemptAt: lastAutoEPGFailureByServerID[serverID],
+                   now: now
+               ) {
+                do {
+                    _ = try await syncEPG(for: refreshedServer, modelContext: modelContext)
+                    lastAutoEPGFailureByServerID.removeValue(forKey: serverID)
+                    summary.refreshedEPGServerIDs.append(serverID)
+                } catch is CancellationError {
+                    break
+                } catch let urlError as URLError where urlError.code == .cancelled {
+                    break
+                } catch {
+                    lastAutoEPGFailureByServerID[serverID] = now
+                    summary.failedEPGServerIDs.append(serverID)
+                }
+            }
+        }
+
+        return summary
     }
 
     func epgProgramsByKey(
@@ -663,6 +804,8 @@ final class ServerStore {
             onServerDeleted?(server)
         }
         let serverID = server.id
+        lastAutoCatalogFailureByServerID.removeValue(forKey: serverID)
+        lastAutoEPGFailureByServerID.removeValue(forKey: serverID)
         if let categories = try? modelContext.fetch(FetchDescriptor<LiveCategory>(predicate: #Predicate { $0.serverID == serverID })) {
             categories.forEach { modelContext.delete($0) }
         }
@@ -751,5 +894,13 @@ final class ServerStore {
         }
 
         return (snapshots, serversByID)
+    }
+
+    private func fetchServer(id: UUID, modelContext: ModelContext) -> XtreamServer? {
+        var descriptor = FetchDescriptor<XtreamServer>(
+            predicate: #Predicate { $0.id == id }
+        )
+        descriptor.fetchLimit = 1
+        return try? modelContext.fetch(descriptor).first
     }
 }

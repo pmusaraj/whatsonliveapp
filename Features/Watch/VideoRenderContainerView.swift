@@ -2,34 +2,26 @@ import SwiftUI
 
 struct VideoRenderContainerView: UIViewRepresentable {
     let renderView: UIView
+    var onAttachedToWindow: (@MainActor () -> Void)? = nil
+    var onWillDetachFromWindow: (@MainActor (VideoRenderHostView) -> Void)? = nil
 
-    func makeUIView(context: Context) -> UIView {
-        let host = UIView()
-        host.backgroundColor = .black
-        attachRenderView(to: host)
+    func makeUIView(context: Context) -> VideoRenderHostView {
+        let host = VideoRenderHostView()
+        host.onAttachedToWindow = onAttachedToWindow
+        host.onWillDetachFromWindow = onWillDetachFromWindow
+        host.attach(renderView)
         return host
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
-        if renderView.superview !== uiView {
-            attachRenderView(to: uiView)
+    func updateUIView(_ uiView: VideoRenderHostView, context: Context) {
+        uiView.onAttachedToWindow = onAttachedToWindow
+        uiView.onWillDetachFromWindow = onWillDetachFromWindow
+        if uiView.targetRenderView !== renderView || renderView.superview !== uiView {
+            uiView.attach(renderView)
         }
     }
 
-    private func attachRenderView(to host: UIView) {
-        for subview in host.subviews where subview !== renderView {
-            subview.removeFromSuperview()
-        }
-        if renderView.superview != nil {
-            renderView.removeFromSuperview()
-        }
-        renderView.translatesAutoresizingMaskIntoConstraints = false
-        host.addSubview(renderView)
-        NSLayoutConstraint.activate([
-            renderView.topAnchor.constraint(equalTo: host.topAnchor),
-            renderView.leadingAnchor.constraint(equalTo: host.leadingAnchor),
-            renderView.bottomAnchor.constraint(equalTo: host.bottomAnchor),
-            renderView.trailingAnchor.constraint(equalTo: host.trailingAnchor)
-        ])
+    static func dismantleUIView(_ uiView: VideoRenderHostView, coordinator: ()) {
+        uiView.detachHost()
     }
 }

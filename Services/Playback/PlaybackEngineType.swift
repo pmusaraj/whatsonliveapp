@@ -8,7 +8,7 @@ enum PlaybackEngineType: String, CaseIterable, Codable, Sendable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .vlc: "VLC (MPEG-TS & HLS)"
+        case .vlc: "VLC 4 (MPEG-TS, HLS & PiP)"
         case .avPlayer: "Native AVPlayer (HLS & PiP)"
         }
     }

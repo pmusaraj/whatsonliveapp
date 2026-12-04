@@ -6,6 +6,7 @@ struct IPadSplitWatchLayout: View {
     let selectedChannel: MatchedChannel?
     let otherLiveEvents: [SportsEvent]
     let matchedChannelsByEventID: [String: [MatchedChannel]]
+    var isBoundToActivePlayback: Bool = true
     let hasConfiguredServers: Bool
     let now: Date
     let onSelectChannel: (MatchedChannel) -> Void
@@ -22,6 +23,7 @@ struct IPadSplitWatchLayout: View {
                 VStack(alignment: .leading, spacing: 14) {
                     LiveVideoPlayerView(
                         isFullscreenSurface: false,
+                        isBoundToActivePlayback: isBoundToActivePlayback,
                         hasConfiguredServers: hasConfiguredServers,
                         channelCount: matchedChannels.count,
                         isDrawerOpen: false,

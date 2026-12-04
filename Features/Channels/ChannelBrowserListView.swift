@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ChannelBrowserListView: View {
     let items: [ChannelBrowserItem]
+    var playingChannelID: String? = nil
     let onPlay: (ChannelBrowserItem) -> Void
     let onInspect: (ChannelBrowserItem) -> Void
     let onToggleFavorite: (ChannelBrowserItem) -> Void
@@ -14,6 +15,7 @@ struct ChannelBrowserListView: View {
                 ForEach(items) { item in
                     ChannelBrowserRow(
                         item: item,
+                        isPlaying: playingChannelID == item.id,
                         onPlay: { onPlay(item) },
                         onInspect: { onInspect(item) },
                         onToggleFavorite: { onToggleFavorite(item) }
@@ -28,13 +30,15 @@ struct ChannelBrowserListView: View {
         }
         #else
         List(items) { item in
+            let isPlaying = playingChannelID == item.id
             ChannelBrowserRow(
                 item: item,
+                isPlaying: isPlaying,
                 onPlay: { onPlay(item) },
                 onInspect: { onInspect(item) },
                 onToggleFavorite: { onToggleFavorite(item) }
             )
-            .listRowBackground(Theme.surfacePrimary)
+            .listRowBackground(isPlaying ? Theme.guideAccentSurface : Theme.surfacePrimary)
             .onAppear {
                 onRowAppear(item.id)
             }
@@ -42,6 +46,7 @@ struct ChannelBrowserListView: View {
         .platformGroupedListStyle()
         .platformHideScrollBackground()
         .platformCompactListTopMargin()
+        .platformTabBarBottomClearance()
         #endif
     }
 }

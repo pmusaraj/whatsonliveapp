@@ -9,7 +9,6 @@ final class AppStore {
     private static let preferredEngineKey = "whatsonlive.preferredEngine"
     private static let autoPlayTopChannelKey = "whatsonlive.autoPlayTopChannel"
     private static let hardwareDeinterlaceKey = "whatsonlive.hardwareDeinterlace"
-    private static let backgroundPiPEnabledKey = "whatsonlive.backgroundPiPEnabled"
 
     var selectedTab: AppTab = .live
     var selectedHomeFilter: HomeFeedFilter = .editorsPicks
@@ -54,10 +53,13 @@ final class AppStore {
         }
     }
 
+    /// Picture in Picture always engages automatically on iOS/iPadOS when minimizing or backgrounding during playback.
     var backgroundPiPEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(backgroundPiPEnabled, forKey: Self.backgroundPiPEnabledKey)
-        }
+        #if os(tvOS)
+        false
+        #else
+        true
+        #endif
     }
 
     init() {
@@ -73,11 +75,7 @@ final class AppStore {
            let engine = PlaybackEngineType(rawValue: engineRaw) {
             self.preferredEngine = engine
         } else {
-            #if os(tvOS)
             self.preferredEngine = .vlc
-            #else
-            self.preferredEngine = .avPlayer
-            #endif
         }
 
         if UserDefaults.standard.object(forKey: Self.autoPlayTopChannelKey) != nil {
@@ -90,12 +88,6 @@ final class AppStore {
             self.hardwareDeinterlace = UserDefaults.standard.bool(forKey: Self.hardwareDeinterlaceKey)
         } else {
             self.hardwareDeinterlace = true
-        }
-
-        if UserDefaults.standard.object(forKey: Self.backgroundPiPEnabledKey) != nil {
-            self.backgroundPiPEnabled = UserDefaults.standard.bool(forKey: Self.backgroundPiPEnabledKey)
-        } else {
-            self.backgroundPiPEnabled = true
         }
     }
 

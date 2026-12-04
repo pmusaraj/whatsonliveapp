@@ -40,6 +40,10 @@ final class ChannelsBrowserViewModel {
         }
     }
 
+    func item(for channelID: String) -> ChannelBrowserItem? {
+        allItems.first { $0.id == channelID }
+    }
+
     var playbackContextTitle: String {
         guard let server = selectedServerOption else {
             return currentFilterLabel

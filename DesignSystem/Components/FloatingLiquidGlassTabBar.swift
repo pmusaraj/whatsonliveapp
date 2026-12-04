@@ -3,6 +3,12 @@ import SwiftUI
 
 struct FloatingLiquidGlassTabBar: View {
     static let compactBarHeight: CGFloat = 62
+    static let compactBottomPadding: CGFloat = 4
+    static let compactContentClearanceGap: CGFloat = 20
+
+    static func compactBottomClearance(safeAreaBottom: CGFloat) -> CGFloat {
+        safeAreaBottom + compactBarHeight + compactBottomPadding + compactContentClearanceGap
+    }
 
     let tabs: [AppTab]
     let selectedTab: AppTab
@@ -51,7 +57,7 @@ struct FloatingLiquidGlassTabBar: View {
         }
         .padding(.horizontal, isCompact ? 16 : 0)
         .padding(.top, isCompact ? 0 : 8)
-        .padding(.bottom, isCompact ? 4 : 8)
+        .padding(.bottom, isCompact ? Self.compactBottomPadding : 8)
         .frame(maxWidth: isCompact ? .infinity : nil)
     }
 

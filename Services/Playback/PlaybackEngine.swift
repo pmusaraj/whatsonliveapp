@@ -16,4 +16,8 @@ protocol PlaybackEngine: AnyObject {
     func selectAudioTrack(id: String)
     func setDeinterlace(_ enabled: Bool)
     func togglePictureInPicture()
+    @discardableResult func startPictureInPictureIfPossible() -> Bool
+    func stopPictureInPictureIfActive()
+    func prepareForSurfaceTransition()
+    func handleRenderSurfaceAttached()
 }

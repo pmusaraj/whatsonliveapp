@@ -9,9 +9,12 @@ final class MockPlaybackEngine: PlaybackEngine {
     var isMuted = false
     var isAspectFill = false
     var isPiPSupported = true
+    var canStartPiP = true
 
     private(set) var events: [String] = []
     private(set) var loadedRequests: [PlaybackRequest] = []
+    private(set) var prepareTransitionCount = 0
+    private(set) var surfaceAttachedCount = 0
     var loadDelay: Duration = .zero
     var teardownDelay: Duration = .zero
     var autoEmitPlayingOnLoad = true
@@ -67,5 +70,23 @@ final class MockPlaybackEngine: PlaybackEngine {
 
     func togglePictureInPicture() {
         events.append("pip")
+    }
+
+    @discardableResult
+    func startPictureInPictureIfPossible() -> Bool {
+        events.append("startPiP")
+        return canStartPiP
+    }
+
+    func stopPictureInPictureIfActive() {
+        events.append("stopPiP")
+    }
+
+    func prepareForSurfaceTransition() {
+        prepareTransitionCount += 1
+    }
+
+    func handleRenderSurfaceAttached() {
+        surfaceAttachedCount += 1
     }
 }

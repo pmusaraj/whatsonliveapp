@@ -3,6 +3,7 @@ import SwiftUI
 struct FavoriteGuideChannelCell: View {
     let row: FavoriteGuideRowData
     let metrics: GuideTimelineMetrics
+    var isPlaying: Bool = false
     let onPlay: () -> Void
     let onInspect: () -> Void
     let onRemoveFavorite: () -> Void
@@ -31,21 +32,36 @@ struct FavoriteGuideChannelCell: View {
                     Text(row.channel.name)
                         .font(.caption)
                         .fontWeight(.semibold)
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(isPlaying ? Theme.accentBlue : Theme.textPrimary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
-                    Text(subtitleLabel)
-                        .font(.caption2)
-                        .foregroundStyle(Theme.textTertiary)
-                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        if isPlaying {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Theme.accentBlue)
+                        }
+
+                        Text(subtitleLabel)
+                            .font(.caption2)
+                            .foregroundStyle(isPlaying ? Theme.textSecondary : Theme.textTertiary)
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
             .frame(width: metrics.channelColumnWidth, height: metrics.rowHeight, alignment: .leading)
-            .background(Theme.surfacePrimary)
+            .background(isPlaying ? Theme.guideAccentSurface : Theme.surfacePrimary)
+            .overlay(alignment: .leading) {
+                if isPlaying {
+                    Rectangle()
+                        .fill(Theme.accentBlue)
+                        .frame(width: 3)
+                }
+            }
             .contentShape(.rect)
         }
         .buttonStyle(CardPressButtonStyle(focusedScale: 1.015, cornerRadius: 0))

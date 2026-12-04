@@ -7,7 +7,7 @@ enum PlaybackState: Equatable, Sendable {
     case playing
     case paused
     case reconnecting(attempt: Int, maxAttempts: Int)
-    case failed(String)
+    case failed(String, kind: PlaybackFailureKind = .general)
 
     var isBusy: Bool {
         switch self {

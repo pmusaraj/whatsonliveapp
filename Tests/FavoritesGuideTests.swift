@@ -109,4 +109,19 @@ struct FavoritesGuideTests {
         #expect(fallbackPrograms[0].subtitle == "La Liga")
         #expect(fallbackPrograms[0].isFromSportsFeed)
     }
+
+    @Test("Positions No data placeholder at start of first time slot regardless of mid-slot reference time")
+    func positionsNoDataPlaceholderAtStartOfTimeSlot() {
+        var calendar = Calendar.current
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        let components = DateComponents(year: 2026, month: 12, day: 3, hour: 19, minute: 18, second: 0)
+        let midSlotReference = calendar.date(from: components) ?? .now
+
+        let metrics = GuideTimelineMetrics(referenceDate: midSlotReference, isRegularWidth: false)
+        let noDataFrame = metrics.noDataFrame
+
+        #expect(noDataFrame.x == 0)
+        #expect(noDataFrame.width == min(metrics.slotWidth * 4, metrics.totalWidth))
+        #expect(metrics.xOffset(for: midSlotReference) > 0)
+    }
 }

@@ -4,32 +4,50 @@ import Observation
 @Observable
 @MainActor
 final class SportsGridStore {
-    private let feedClient = HeyWhatsOnClient()
+    private let feedClient: HeyWhatsOnClient
     private let matcher = EventChannelMatcher()
 
     var events: [SportsEvent] = []
     var feedGeneratedAt: Date?
     var matchedChannelsByEventID: [String: [MatchedChannel]] = [:]
     private(set) var heyWhatsOnChannelSchedules: [HeyWhatsOnChannelSchedule] = []
+    private(set) var lastRefreshedAt: Date?
     var isLoading = false
     var errorMessage: String?
     private(set) var isMatchingChannels = false
+    private(set) var isMatchingUpcomingChannels = false
     private(set) var hasCompletedInitialMatch = false
+    private(set) var resolvedEventIDs: Set<String> = []
 
     var isResolvingChannels: Bool {
-        isMatchingChannels || !hasCompletedInitialMatch
+        isMatchingChannels || isMatchingUpcomingChannels || !hasCompletedInitialMatch
+    }
+
+    func isResolvingChannels(for eventID: String) -> Bool {
+        guard isResolvingChannels else { return false }
+        return !resolvedEventIDs.contains(eventID)
     }
 
     private var baseEditorsPicks: [SportsEvent] = []
     private var basePremiumEvents: [SportsEvent] = []
     private var hasLoadedRemoteAliases = false
+    @ObservationIgnored private var lastAutoRefreshFailureAt: Date?
+    @ObservationIgnored private var matchGeneration = 0
+    @ObservationIgnored private var upcomingMatchTask: Task<Void, Never>?
+
+    init(feedClient: HeyWhatsOnClient = HeyWhatsOnClient()) {
+        self.feedClient = feedClient
+    }
 
     func refreshFeed(
         forceRefresh: Bool,
         channels: [LiveChannelSnapshot],
         serversByID: [UUID: ServerSummary],
         preferredRegions: [BroadcastRegion],
-        epgProgramsByKey: [String: [EPGProgramSnapshot]] = [:]
+        epgProgramsByKey: [String: [EPGProgramSnapshot]] = [:],
+        prioritizeLiveEvents: Bool = false,
+        homeFilter: HomeFeedFilter = .all,
+        now: Date = .now
     ) async {
         isLoading = true
         errorMessage = nil
@@ -66,11 +84,51 @@ final class SportsGridStore {
                 channels: channels,
                 serversByID: serversByID,
                 preferredRegions: preferredRegions,
-                epgProgramsByKey: epgProgramsByKey
+                epgProgramsByKey: epgProgramsByKey,
+                prioritizeLiveEvents: prioritizeLiveEvents,
+                homeFilter: homeFilter,
+                now: now
             )
+            lastRefreshedAt = .now
+            lastAutoRefreshFailureAt = nil
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    @discardableResult
+    func refreshFeedIfStale(
+        policy: AutoRefreshPolicy = AutoRefreshPolicy(),
+        now: Date = .now,
+        channels: [LiveChannelSnapshot],
+        serversByID: [UUID: ServerSummary],
+        preferredRegions: [BroadcastRegion],
+        epgProgramsByKey: [String: [EPGProgramSnapshot]] = [:]
+    ) async -> Bool {
+        guard !isLoading else { return false }
+        if let lastFailure = lastAutoRefreshFailureAt {
+            let elapsed = now.timeIntervalSince(lastFailure)
+            if elapsed >= 0 && elapsed < 60 && !events.isEmpty {
+                return false
+            }
+        }
+        guard policy.shouldRefreshSportsFeed(lastRefreshedAt: lastRefreshedAt, now: now) else {
+            return false
+        }
+
+        await refreshFeed(
+            forceRefresh: false,
+            channels: channels,
+            serversByID: serversByID,
+            preferredRegions: preferredRegions,
+            epgProgramsByKey: epgProgramsByKey
+        )
+
+        if errorMessage != nil {
+            lastAutoRefreshFailureAt = now
+            return false
+        }
+        return true
     }
 
     private func fetchPicksSafely(forceRefresh: Bool) async -> Result<SportsFeedResult, any Error> {
@@ -85,13 +143,118 @@ final class SportsGridStore {
         channels: [LiveChannelSnapshot],
         serversByID: [UUID: ServerSummary],
         preferredRegions: [BroadcastRegion],
-        epgProgramsByKey: [String: [EPGProgramSnapshot]] = [:]
+        epgProgramsByKey: [String: [EPGProgramSnapshot]] = [:],
+        prioritizeLiveEvents: Bool = false,
+        homeFilter: HomeFeedFilter = .all,
+        now: Date = .now
     ) async {
+        matchGeneration += 1
+        let generation = matchGeneration
+        upcomingMatchTask?.cancel()
+        upcomingMatchTask = nil
+        isMatchingUpcomingChannels = false
         isMatchingChannels = true
-        defer { isMatchingChannels = false }
 
-        let now = Date.now
-        let resolvedChannels = channels.map { channel -> LiveChannelSnapshot in
+        let resolvedChannels = resolveChannels(channels)
+        let aggregated = SportsEventAggregator.aggregate(
+            editorsPicks: baseEditorsPicks,
+            premiumEvents: basePremiumEvents,
+            ppvEvents: []
+        )
+        events = aggregated
+
+        if aggregated.isEmpty || resolvedChannels.isEmpty {
+            guard matchGeneration == generation else { return }
+            matchedChannelsByEventID = [:]
+            resolvedEventIDs = Set(aggregated.map(\.id))
+            isMatchingChannels = false
+            hasCompletedInitialMatch = true
+            return
+        }
+
+        if prioritizeLiveEvents {
+            let liveSectionEvents = aggregated.filter {
+                $0.isLive(at: now) && matchesHomeFilter($0, filter: homeFilter)
+            }
+            if !liveSectionEvents.isEmpty {
+                let liveEventIDs = Set(liveSectionEvents.map(\.id))
+                let remainingEvents = aggregated.filter { !liveEventIDs.contains($0.id) }
+                if !remainingEvents.isEmpty {
+                    let liveComputed = await matcher.match(
+                        events: liveSectionEvents,
+                        channels: resolvedChannels,
+                        serversByID: serversByID,
+                        preferredRegions: preferredRegions,
+                        epgProgramsByKey: epgProgramsByKey
+                    )
+                    guard matchGeneration == generation else { return }
+                    guard !Task.isCancelled else {
+                        isMatchingChannels = false
+                        return
+                    }
+
+                    matchedChannelsByEventID = liveComputed
+                    resolvedEventIDs = liveEventIDs
+                    isMatchingChannels = false
+                    isMatchingUpcomingChannels = true
+
+                    upcomingMatchTask = Task(priority: .utility) { [weak self] in
+                        await Task.yield()
+                        guard !Task.isCancelled, let self, self.matchGeneration == generation else { return }
+                        defer {
+                            if self.matchGeneration == generation {
+                                self.isMatchingUpcomingChannels = false
+                                self.upcomingMatchTask = nil
+                            }
+                        }
+
+                        let remainingComputed = await self.matcher.match(
+                            events: remainingEvents,
+                            channels: resolvedChannels,
+                            serversByID: serversByID,
+                            preferredRegions: preferredRegions,
+                            epgProgramsByKey: epgProgramsByKey
+                        )
+                        guard !Task.isCancelled, self.matchGeneration == generation else { return }
+
+                        var merged = self.matchedChannelsByEventID
+                        for (eventID, matched) in remainingComputed {
+                            merged[eventID] = matched
+                        }
+                        self.matchedChannelsByEventID = merged
+                        self.resolvedEventIDs.formUnion(remainingEvents.map(\.id))
+                        self.hasCompletedInitialMatch = true
+                    }
+                    return
+                }
+            }
+        }
+
+        let computed = await matcher.match(
+            events: aggregated,
+            channels: resolvedChannels,
+            serversByID: serversByID,
+            preferredRegions: preferredRegions,
+            epgProgramsByKey: epgProgramsByKey
+        )
+        guard matchGeneration == generation else { return }
+        guard !Task.isCancelled else {
+            isMatchingChannels = false
+            return
+        }
+
+        matchedChannelsByEventID = computed
+        resolvedEventIDs = Set(aggregated.map(\.id))
+        isMatchingChannels = false
+        hasCompletedInitialMatch = true
+    }
+
+    func waitForPendingUpcomingMatch() async {
+        await upcomingMatchTask?.value
+    }
+
+    private func resolveChannels(_ channels: [LiveChannelSnapshot]) -> [LiveChannelSnapshot] {
+        channels.map { channel -> LiveChannelSnapshot in
             guard channel.canonicalNetworkID == nil,
                   let resolvedID = NetworkAliasRegistry.resolve(
                       cleanedName: channel.normalizedName,
@@ -122,28 +285,17 @@ final class SportsGridStore {
                 resolvedEPGChannelID: channel.resolvedEPGChannelID
             )
         }
+    }
 
-        let ppvEvents = XtreamEventExtractor.extractEvents(
-            from: resolvedChannels,
-            epgProgramsByKey: epgProgramsByKey,
-            now: now
-        )
-        let aggregated = SportsEventAggregator.aggregate(
-            editorsPicks: baseEditorsPicks,
-            premiumEvents: basePremiumEvents,
-            ppvEvents: ppvEvents
-        )
-        events = aggregated
-
-        let computed = await matcher.match(
-            events: aggregated,
-            channels: resolvedChannels,
-            serversByID: serversByID,
-            preferredRegions: preferredRegions,
-            epgProgramsByKey: epgProgramsByKey
-        )
-        matchedChannelsByEventID = computed
-        hasCompletedInitialMatch = true
+    private func matchesHomeFilter(_ event: SportsEvent, filter: HomeFeedFilter) -> Bool {
+        switch filter {
+        case .editorsPicks:
+            event.isEditorsPick
+        case .all:
+            true
+        case .sport(let sportFilter):
+            event.sportCategoryLabel == sportFilter
+        }
     }
 
     func matchedChannels(for eventID: String) -> [MatchedChannel] {
@@ -190,10 +342,8 @@ final class SportsGridStore {
         let activeEvents = visibleEvents(at: now, filter: .all, watchableOnly: watchableOnly, searchText: "")
         var counts: [String: Int] = [:]
         for event in activeEvents {
+            guard event.sportCategoryLabel != "PPV" else { continue }
             counts[event.sportCategoryLabel, default: 0] += 1
-            if event.isPPV && event.sportCategoryLabel != "PPV" {
-                counts["PPV", default: 0] += 1
-            }
         }
         return counts
             .map { (sport: $0.key, count: $0.value) }
@@ -258,11 +408,7 @@ final class SportsGridStore {
             case .all:
                 break
             case .sport(let sportFilter):
-                if sportFilter == "PPV" {
-                    guard event.isPPV || event.sportCategoryLabel == "PPV" else { return false }
-                } else {
-                    guard event.sportCategoryLabel == sportFilter else { return false }
-                }
+                guard event.sportCategoryLabel == sportFilter else { return false }
             }
 
             if watchableOnly && matchedChannels(for: event.id).isEmpty {

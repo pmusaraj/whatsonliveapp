@@ -45,14 +45,6 @@ struct SportsEventCard: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
 
-                if event.isPPV {
-                    TagPillView(
-                        title: "PPV",
-                        tint: Theme.warningAmber,
-                        background: Theme.warningAmber.opacity(0.16)
-                    )
-                }
-
                 Spacer(minLength: 4)
 
                 if !isLive {

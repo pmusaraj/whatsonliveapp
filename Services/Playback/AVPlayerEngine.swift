@@ -34,7 +34,14 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
     private var timeControlObservation: NSKeyValueObservation?
     private var failureObserverTask: Task<Void, Never>?
     private var telemetryTask: Task<Void, Never>?
+    private var transitionResumeTask: Task<Void, Never>?
     private var isStopping = false
+    private var isPausedByUser = false
+    private var allowsPiP = false
+    private var shouldResumeAfterAudioInterruption = false
+    private var hasNotifiedFailureForCurrentLoad = false
+    private var transitionResumeDeadline: ContinuousClock.Instant?
+    private let audioSessionObserver = AudioSessionObserver()
 
     override init() {
         super.init()
@@ -45,6 +52,13 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
     func load(_ request: PlaybackRequest) async {
         await stopAndTeardown()
         isStopping = false
+        isPausedByUser = false
+        allowsPiP = request.allowsPiP
+        shouldResumeAfterAudioInterruption = false
+        hasNotifiedFailureForCurrentLoad = false
+        transitionResumeDeadline = nil
+        transitionResumeTask?.cancel()
+        transitionResumeTask = nil
 
         AudioSessionConfigurator.activatePlaybackSession()
         delegate?.engineDidUpdateState(.connecting)
@@ -66,36 +80,47 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
         avPlayer.usesExternalPlaybackWhileExternalScreenIsActive = true
         #endif
         avPlayer.automaticallyWaitsToMinimizeStalling = true
+        avPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
 
         player = avPlayer
         containerView.playerLayer.player = avPlayer
         containerView.playerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
 
-        if AVPictureInPictureController.isPictureInPictureSupported(), request.allowsPiP {
-            let pip = AVPictureInPictureController(playerLayer: containerView.playerLayer)
-            pip?.delegate = self
-            #if !os(tvOS)
-            pip?.canStartPictureInPictureAutomaticallyFromInline = true
-            pip?.requiresLinearPlayback = true
-            #endif
-            pipController = pip
-        }
+        configurePiPControllerIfNeeded()
 
         attachObservers(to: avPlayer, item: item)
+        audioSessionObserver.start { [weak self] event in
+            self?.handleAudioSessionEvent(event)
+        }
         avPlayer.play()
         startTelemetryPolling(item: item)
     }
 
     func play() {
+        isPausedByUser = false
+        shouldResumeAfterAudioInterruption = false
         player?.play()
     }
 
     func pause() {
+        isPausedByUser = true
+        shouldResumeAfterAudioInterruption = false
+        transitionResumeDeadline = nil
+        transitionResumeTask?.cancel()
+        transitionResumeTask = nil
         player?.pause()
     }
 
     func stopAndTeardown() async {
         isStopping = true
+        isPausedByUser = false
+        allowsPiP = false
+        shouldResumeAfterAudioInterruption = false
+        hasNotifiedFailureForCurrentLoad = false
+        audioSessionObserver.stop()
+        transitionResumeDeadline = nil
+        transitionResumeTask?.cancel()
+        transitionResumeTask = nil
         telemetryTask?.cancel()
         telemetryTask = nil
         failureObserverTask?.cancel()
@@ -143,6 +168,118 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
         }
     }
 
+    @discardableResult
+    func startPictureInPictureIfPossible() -> Bool {
+        #if !os(tvOS)
+        guard !isStopping, !isPausedByUser, allowsPiP else { return false }
+        configurePiPControllerIfNeeded()
+        guard let pipController else { return false }
+        if pipController.isPictureInPictureActive {
+            return true
+        }
+        guard pipController.isPictureInPicturePossible else {
+            return false
+        }
+        AudioSessionConfigurator.activatePlaybackSession()
+        pipController.startPictureInPicture()
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    func stopPictureInPictureIfActive() {
+        #if !os(tvOS)
+        guard let pipController, pipController.isPictureInPictureActive else { return }
+        pipController.stopPictureInPicture()
+        #endif
+    }
+
+    private func configurePiPControllerIfNeeded() {
+        guard AVPictureInPictureController.isPictureInPictureSupported(), allowsPiP else { return }
+        if pipController == nil {
+            let pip = AVPictureInPictureController(playerLayer: containerView.playerLayer)
+            pip?.delegate = self
+            pipController = pip
+        }
+        #if !os(tvOS)
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+        pipController?.requiresLinearPlayback = true
+        #endif
+    }
+
+    func prepareForSurfaceTransition() {
+        guard !isStopping, !isPausedByUser, player != nil else { return }
+        transitionResumeDeadline = ContinuousClock.now + .seconds(2)
+    }
+
+    func handleRenderSurfaceAttached() {
+        guard !isStopping, let avPlayer = player, avPlayer.currentItem != nil else { return }
+        if containerView.playerLayer.player !== avPlayer {
+            containerView.playerLayer.player = avPlayer
+        }
+        containerView.playerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        configurePiPControllerIfNeeded()
+
+        guard !isPausedByUser,
+              let deadline = transitionResumeDeadline,
+              ContinuousClock.now <= deadline else {
+            return
+        }
+
+        resumeIfSpuriouslyPaused(avPlayer)
+        transitionResumeTask?.cancel()
+        transitionResumeTask = Task { [weak self] in
+            for delay in [Duration.milliseconds(150), Duration.milliseconds(350)] {
+                try? await Task.sleep(for: delay)
+                guard let self, !Task.isCancelled, !self.isStopping, !self.isPausedByUser else { return }
+                guard let currentDeadline = self.transitionResumeDeadline,
+                      ContinuousClock.now <= currentDeadline,
+                      self.player === avPlayer else {
+                    return
+                }
+                self.resumeIfSpuriouslyPaused(avPlayer)
+            }
+        }
+    }
+
+    private func resumeIfSpuriouslyPaused(_ avPlayer: AVPlayer) {
+        if avPlayer.timeControlStatus == .paused || avPlayer.rate == 0 {
+            AudioSessionConfigurator.activatePlaybackSession()
+            avPlayer.play()
+        }
+    }
+
+    private func handleAudioSessionEvent(_ event: AudioSessionEvent) {
+        switch event {
+        case .interruptionBegan:
+            shouldResumeAfterAudioInterruption = !isStopping && !isPausedByUser && player?.currentItem != nil
+        case .interruptionEnded(let shouldResume):
+            let shouldResumePlayback = shouldResume && shouldResumeAfterAudioInterruption
+            shouldResumeAfterAudioInterruption = false
+            guard !isStopping, !isPausedByUser, let avPlayer = player, avPlayer.currentItem != nil else { return }
+            if shouldResumePlayback {
+                AudioSessionConfigurator.activatePlaybackSession()
+                avPlayer.play()
+            } else if avPlayer.timeControlStatus == .paused {
+                delegate?.engineDidUpdateState(.paused)
+            }
+        case .oldDeviceUnavailable:
+            guard !isStopping, player != nil else { return }
+            shouldResumeAfterAudioInterruption = false
+            pause()
+        case .routeChanged:
+            guard !isStopping, !isPausedByUser, !shouldResumeAfterAudioInterruption,
+                  let avPlayer = player, avPlayer.currentItem != nil else {
+                return
+            }
+            if avPlayer.timeControlStatus == .paused || avPlayer.rate == 0 {
+                AudioSessionConfigurator.activatePlaybackSession()
+                avPlayer.play()
+            }
+        }
+    }
+
     private func attachObservers(to avPlayer: AVPlayer, item: AVPlayerItem) {
         statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             Task { @MainActor [weak self] in
@@ -151,11 +288,15 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
                 case .readyToPlay:
                     await self.refreshAudioTracks(item: observedItem)
                     if avPlayer.timeControlStatus == .playing {
+                        self.hasNotifiedFailureForCurrentLoad = false
                         self.delegate?.engineDidUpdateState(.playing)
                     }
                 case .failed:
-                    let message = observedItem.error?.localizedDescription ?? "Stream failed to load."
-                    self.delegate?.engineDidFail(message: message, recoverable: true)
+                    self.notifyFailure(
+                        for: observedItem,
+                        error: observedItem.error,
+                        fallbackMessage: "Stream failed to load."
+                    )
                 case .unknown:
                     break
                 @unknown default:
@@ -169,6 +310,7 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
                 guard let self, !self.isStopping else { return }
                 switch observedPlayer.timeControlStatus {
                 case .playing:
+                    self.hasNotifiedFailureForCurrentLoad = false
                     self.delegate?.engineDidUpdateState(.playing)
                 case .waitingToPlayAtSpecifiedRate:
                     if observedPlayer.currentItem?.status == .readyToPlay {
@@ -177,6 +319,14 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
                         self.delegate?.engineDidUpdateState(.connecting)
                     }
                 case .paused:
+                    if !self.isPausedByUser,
+                       let deadline = self.transitionResumeDeadline,
+                       ContinuousClock.now <= deadline,
+                       observedPlayer.currentItem?.status == .readyToPlay {
+                        AudioSessionConfigurator.activatePlaybackSession()
+                        observedPlayer.play()
+                        return
+                    }
                     if observedPlayer.currentItem?.status == .readyToPlay {
                         self.delegate?.engineDidUpdateState(.paused)
                     }
@@ -194,9 +344,41 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
             for await note in notifications {
                 guard let self, !self.isStopping else { break }
                 let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
-                let message = error?.localizedDescription ?? "Playback interrupted."
-                self.delegate?.engineDidFail(message: message, recoverable: true)
+                self.notifyFailure(
+                    for: item,
+                    error: error,
+                    fallbackMessage: "Playback interrupted."
+                )
             }
+        }
+    }
+
+    private func notifyFailure(for item: AVPlayerItem, error: Error?, fallbackMessage: String) {
+        guard !isStopping, !hasNotifiedFailureForCurrentLoad else { return }
+        hasNotifiedFailureForCurrentLoad = true
+
+        let statusCode = item.errorLog()?.events.last?.errorStatusCode
+        let nsError = error as NSError?
+        if statusCode == 403 || statusCode == 451 || nsError?.code == -12660 {
+            delegate?.engineDidFail(
+                message: "This channel appears to be geo-blocked in your region.",
+                recoverable: false
+            )
+        } else if statusCode == 404 || statusCode == 410 || nsError?.code == -12938 || nsError?.code == -12661 {
+            delegate?.engineDidFail(
+                message: "Stream is offline or unavailable.",
+                recoverable: false
+            )
+        } else if statusCode == 401 {
+            delegate?.engineDidFail(
+                message: "Stream authorization failed (HTTP 401).",
+                recoverable: false
+            )
+        } else {
+            delegate?.engineDidFail(
+                message: error?.localizedDescription ?? fallbackMessage,
+                recoverable: true
+            )
         }
     }
 
@@ -271,37 +453,41 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
         return "\(option.displayName)|\(lang)"
     }
 
+    nonisolated private func notifyPiPActive(_ isActive: Bool) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                delegate?.engineDidUpdatePiPActive(isActive)
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.delegate?.engineDidUpdatePiPActive(isActive)
+            }
+        }
+    }
+
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
-        Task { @MainActor [weak self] in
-            self?.delegate?.engineDidUpdatePiPActive(true)
-        }
+        notifyPiPActive(true)
     }
 
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
-        Task { @MainActor [weak self] in
-            self?.delegate?.engineDidUpdatePiPActive(true)
-        }
+        notifyPiPActive(true)
     }
 
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
-        Task { @MainActor [weak self] in
-            self?.delegate?.engineDidUpdatePiPActive(false)
-        }
+        notifyPiPActive(false)
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
-        Task { @MainActor [weak self] in
-            self?.delegate?.engineDidUpdatePiPActive(false)
-        }
+        notifyPiPActive(false)
     }
 
     nonisolated func pictureInPictureController(

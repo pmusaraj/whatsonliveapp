@@ -38,6 +38,10 @@ struct GuideTimelineMetrics: Hashable, Sendable {
         slotWidth * Double(slotCount)
     }
 
+    var noDataFrame: (x: Double, width: Double) {
+        (x: 0, width: min(slotWidth * 4, totalWidth))
+    }
+
     var timeSlots: [Date] {
         (0 ..< slotCount).map { index in
             windowStart.addingTimeInterval(Double(index) * slotDuration)

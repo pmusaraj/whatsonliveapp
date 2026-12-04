@@ -63,7 +63,11 @@ final class OrientationManager {
 
     func exitFullscreen() {
         guard Self.isPhone else { return }
+        let needsRotation = allowedOrientations != .portrait || UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .contains { !$0.effectiveGeometry.interfaceOrientation.isPortrait }
         allowedOrientations = .portrait
+        guard needsRotation else { return }
         applyOrientation(.portrait)
     }
 

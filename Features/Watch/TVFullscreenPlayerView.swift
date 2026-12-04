@@ -54,8 +54,11 @@ struct TVFullscreenPlayerView: View {
                 .ignoresSafeArea()
 
             if playerStore.isFullscreen && playerStore.activeChannel != nil {
-                VideoRenderContainerView(renderView: playerStore.renderView)
-                    .ignoresSafeArea()
+                VideoRenderContainerView(
+                    renderView: playerStore.renderView,
+                    onAttachedToWindow: { playerStore.handleRenderSurfaceAttached() }
+                )
+                .ignoresSafeArea()
             }
 
             if !showHUD && !isDrawerOpen && !isPlaybackFailed {
@@ -425,9 +428,9 @@ struct TVFullscreenPlayerView: View {
             .background(.ultraThinMaterial, in: .rect(cornerRadius: 16))
             .allowsHitTesting(false)
 
-        case .failed(let message):
+        case .failed(let message, let kind):
             VStack(spacing: 16) {
-                Label("Stream Unavailable", systemImage: "exclamationmark.triangle.fill")
+                Label(kind.alertTitle, systemImage: kind.symbolName)
                     .font(.title3)
                     .bold()
                     .foregroundStyle(Theme.warningAmber)
@@ -436,7 +439,7 @@ struct TVFullscreenPlayerView: View {
                     .font(.callout)
                     .foregroundStyle(.white.opacity(0.85))
                     .multilineTextAlignment(.center)
-                    .lineLimit(2)
+                    .lineLimit(3)
 
                 HStack(spacing: 16) {
                     Button("Retry", systemImage: "arrow.clockwise", action: onRetry)

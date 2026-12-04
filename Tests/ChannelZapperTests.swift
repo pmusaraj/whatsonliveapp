@@ -110,6 +110,9 @@ struct ChannelZapperTests {
             initialEngineType: .vlc,
             sameServerTeardownDelay: .zero,
             reconnectDelays: [.zero, .zero],
+            failureClassifier: { _, message, _, _ in
+                StreamFailureDiagnosis(kind: .general, message: message, isRecoverable: true)
+            },
             engineFactory: { _ in mock }
         )
 
@@ -176,6 +179,144 @@ struct ChannelZapperTests {
         store.stop()
         #expect(!store.isFullscreen)
         #expect(store.playbackState == .idle)
+    }
+
+    @Test("Fast-fails geo-blocked stream without retrying and tears down active engine")
+    func fastFailsGeoBlockedStreamWithoutRetrying() async throws {
+        let mock = MockPlaybackEngine()
+        mock.failRemainingCount = 1
+        let store = PlayerStore(
+            initialEngineType: .vlc,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [.zero, .zero],
+            failureClassifier: { _, _, _, _ in
+                StreamFailureDiagnosis(
+                    kind: .geoBlocked,
+                    message: "This channel is geo-blocked in your region.",
+                    isRecoverable: false
+                )
+            },
+            engineFactory: { _ in mock }
+        )
+
+        let server = makeServer()
+        let ch1 = makeMatchedChannel(serverID: server.id, streamID: 501, name: "BBC Two (UK)")
+
+        store.zap(to: ch1, server: server, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil {
+            store.playbackState == .failed("This channel is geo-blocked in your region.", kind: .geoBlocked)
+                && mock.events.last == "stop"
+        }
+
+        #expect(store.playbackState == .failed("This channel is geo-blocked in your region.", kind: .geoBlocked))
+        #expect(mock.loadedRequests.count == 1)
+        #expect(mock.events.last == "stop")
+        #expect(store.healthTracker.isRecentlyFailed(ch1.channel.id))
+    }
+
+    @Test("Times out hung stream and stops active engine")
+    func timesOutHungStreamAndStopsEngine() async throws {
+        let mock = MockPlaybackEngine()
+        mock.autoEmitPlayingOnLoad = false
+        let store = PlayerStore(
+            initialEngineType: .vlc,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            connectTimeout: .milliseconds(40),
+            failureClassifier: { _, message, _, _ in
+                StreamFailureDiagnosis(kind: .general, message: message, isRecoverable: true)
+            },
+            engineFactory: { _ in mock }
+        )
+
+        let server = makeServer()
+        let ch1 = makeMatchedChannel(serverID: server.id, streamID: 601, name: "Hung Feed")
+
+        store.zap(to: ch1, server: server, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil {
+            store.playbackState == .failed("Connection timed out.", kind: .timedOut)
+                && mock.events.last == "stop"
+        }
+
+        #expect(store.playbackState == .failed("Connection timed out.", kind: .timedOut))
+        #expect(mock.events.last == "stop")
+        #expect(store.healthTracker.isRecentlyFailed(ch1.channel.id))
+    }
+
+    @Test("Classifies geo-blocked and unavailable HTTP statuses and parses HLS media URIs")
+    func classifiesGeoBlockedAndUnavailableHTTPStatusesAndParsesHLS() {
+        let explicitGeo403 = StreamFailureClassifier.classifyHTTPStatus(
+            403,
+            responseSnippet: "geofence:blocked",
+            categoryName: "Regional (Geo-blocked)",
+            channelName: "BBC Two (UK)",
+            fallbackMessage: "Stream failed"
+        )
+        #expect(explicitGeo403 == StreamFailureDiagnosis(
+            kind: .geoBlocked,
+            message: "This channel is geo-blocked in your region.",
+            isRecoverable: false
+        ))
+
+        let plain403 = StreamFailureClassifier.classifyHTTPStatus(
+            403,
+            fallbackMessage: "Stream failed"
+        )
+        #expect(plain403 == StreamFailureDiagnosis(
+            kind: .geoBlocked,
+            message: "Access denied (HTTP 403). This channel may be geo-blocked in your region.",
+            isRecoverable: false
+        ))
+
+        let status451 = StreamFailureClassifier.classifyHTTPStatus(451, fallbackMessage: "Stream failed")
+        #expect(status451.kind == .geoBlocked)
+        #expect(!status451.isRecoverable)
+
+        let status204 = StreamFailureClassifier.classifyHTTPStatus(204, fallbackMessage: "Stream failed")
+        #expect(status204.kind == .geoBlocked)
+        #expect(!status204.isRecoverable)
+
+        let status404 = StreamFailureClassifier.classifyHTTPStatus(404, fallbackMessage: "Stream failed")
+        #expect(status404.kind == .unavailable)
+        #expect(!status404.isRecoverable)
+
+        let status401 = StreamFailureClassifier.classifyHTTPStatus(401, fallbackMessage: "Stream failed")
+        #expect(status401.kind == .unavailable)
+        #expect(!status401.isRecoverable)
+
+        let status503 = StreamFailureClassifier.classifyHTTPStatus(503, fallbackMessage: "Temp unavailable")
+        #expect(status503 == StreamFailureDiagnosis(
+            kind: .general,
+            message: "Temp unavailable",
+            isRecoverable: true
+        ))
+
+        #expect(StreamFailureClassifier.isGeoBlockedHint(categoryName: "Regional (Geo-blocked)", channelName: "BBC One"))
+        #expect(StreamFailureClassifier.isGeoBlockedHint(categoryName: "News", channelName: "Channel (Geoblocked)"))
+        #expect(!StreamFailureClassifier.isGeoBlockedHint(categoryName: "Sports", channelName: "Sky Sports 1"))
+
+        let baseURL = URL(string: "https://cdn.example.com/live/master.m3u8")!
+        let relativeManifest = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=1200000
+        variant/chunklist.m3u8
+        """
+        #expect(
+            StreamFailureClassifier.parseFirstHLSMediaURI(from: relativeManifest, baseURL: baseURL)
+                == URL(string: "https://cdn.example.com/live/variant/chunklist.m3u8")!
+        )
+
+        let absoluteManifest = """
+        #EXTM3U
+        #EXTINF:4.0,
+        https://edge.example.com/seg01.ts
+        """
+        #expect(
+            StreamFailureClassifier.parseFirstHLSMediaURI(from: absoluteManifest, baseURL: baseURL)
+                == URL(string: "https://edge.example.com/seg01.ts")!
+        )
+
+        #expect(StreamFailureClassifier.parseFirstHLSMediaURI(from: "<html>403 Forbidden</html>", baseURL: baseURL) == nil)
     }
 
     private func waitUntil(

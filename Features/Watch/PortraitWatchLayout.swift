@@ -4,6 +4,7 @@ struct PortraitWatchLayout: View {
     let event: SportsEvent
     let matchedChannels: [MatchedChannel]
     let selectedChannel: MatchedChannel?
+    var isBoundToActivePlayback: Bool = true
     let hasConfiguredServers: Bool
     let now: Date
     let onSelectChannel: (MatchedChannel) -> Void
@@ -17,6 +18,7 @@ struct PortraitWatchLayout: View {
         VStack(alignment: .leading, spacing: 12) {
             LiveVideoPlayerView(
                 isFullscreenSurface: false,
+                isBoundToActivePlayback: isBoundToActivePlayback,
                 hasConfiguredServers: hasConfiguredServers,
                 channelCount: matchedChannels.count,
                 isDrawerOpen: false,

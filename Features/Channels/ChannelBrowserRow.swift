@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ChannelBrowserRow: View {
     let item: ChannelBrowserItem
+    var isPlaying: Bool = false
     let onPlay: () -> Void
     let onInspect: () -> Void
     let onToggleFavorite: () -> Void
@@ -83,13 +84,22 @@ struct ChannelBrowserRow: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(item.name)
                             .font(.subheadline)
-                            .foregroundStyle(Theme.textPrimary)
+                            .fontWeight(isPlaying ? .semibold : .regular)
+                            .foregroundStyle(isPlaying ? Theme.accentBlue : Theme.textPrimary)
                             .lineLimit(1)
 
-                        Text("\(item.serverName) • \(item.categoryName)")
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            if isPlaying {
+                                Image(systemName: "waveform")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Theme.accentBlue)
+                            }
+
+                            Text("\(item.serverName) • \(item.categoryName)")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                        }
                     }
 
                     Spacer(minLength: 6)

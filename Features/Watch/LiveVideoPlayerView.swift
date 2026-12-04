@@ -5,6 +5,7 @@ struct LiveVideoPlayerView: View {
     @Environment(PlayerStore.self) private var playerStore
 
     let isFullscreenSurface: Bool
+    var isBoundToActivePlayback: Bool = true
     let hasConfiguredServers: Bool
     let channelCount: Int
     let isDrawerOpen: Bool
@@ -16,12 +17,14 @@ struct LiveVideoPlayerView: View {
 
     @State private var showControls = true
     @State private var hideControlsTask: Task<Void, Never>?
+    @State private var hasRegisteredVisibleSurface = false
 
     private var shouldMountRenderView: Bool {
+        guard isBoundToActivePlayback, playerStore.activeChannel != nil else { return false }
         if isFullscreenSurface {
-            return playerStore.isFullscreen && playerStore.activeChannel != nil
+            return playerStore.isFullscreen
         }
-        return !playerStore.isFullscreen && playerStore.activeChannel != nil
+        return !playerStore.isFullscreen
     }
 
     var body: some View {
@@ -40,12 +43,24 @@ struct LiveVideoPlayerView: View {
             }
         }
         .onAppear {
-            playerStore.registerVideoSurfaceVisible()
-            if playerStore.playbackState == .playing {
+            syncVisibleSurfaceRegistration(isVisible: isBoundToActivePlayback)
+            if isBoundToActivePlayback && playerStore.playbackState == .playing {
                 scheduleControlsAutoHide()
             }
         }
+        .onChange(of: isBoundToActivePlayback) {
+            syncVisibleSurfaceRegistration(isVisible: isBoundToActivePlayback)
+            if isBoundToActivePlayback && playerStore.playbackState == .playing {
+                scheduleControlsAutoHide()
+            } else if !isBoundToActivePlayback {
+                hideControlsTask?.cancel()
+            }
+        }
         .onChange(of: playerStore.playbackState) {
+            guard isBoundToActivePlayback else {
+                hideControlsTask?.cancel()
+                return
+            }
             switch playerStore.playbackState {
             case .playing:
                 scheduleControlsAutoHide()
@@ -59,13 +74,23 @@ struct LiveVideoPlayerView: View {
         .onChange(of: isDrawerOpen) {
             if isDrawerOpen {
                 hideControlsTask?.cancel()
-            } else if playerStore.playbackState == .playing, showControls {
+            } else if isBoundToActivePlayback && playerStore.playbackState == .playing && showControls {
                 scheduleControlsAutoHide()
             }
         }
         .onDisappear {
-            playerStore.unregisterVideoSurfaceVisible()
+            syncVisibleSurfaceRegistration(isVisible: false)
             hideControlsTask?.cancel()
+        }
+    }
+
+    private func syncVisibleSurfaceRegistration(isVisible: Bool) {
+        guard isVisible != hasRegisteredVisibleSurface else { return }
+        hasRegisteredVisibleSurface = isVisible
+        if isVisible {
+            playerStore.registerVideoSurfaceVisible()
+        } else {
+            playerStore.unregisterVideoSurfaceVisible()
         }
     }
 
@@ -74,10 +99,9 @@ struct LiveVideoPlayerView: View {
             Color.black
                 .ignoresSafeArea(isFullscreenSurface ? .all : [])
 
-            if playerStore.activeChannel != nil {
+            if isBoundToActivePlayback && playerStore.activeChannel != nil {
                 if shouldMountRenderView {
-                    VideoRenderContainerView(renderView: playerStore.renderView)
-                        .ignoresSafeArea(isFullscreenSurface ? .all : [])
+                    renderSurfaceView
                 }
 
                 #if os(tvOS)
@@ -161,6 +185,31 @@ struct LiveVideoPlayerView: View {
     }
 
     @ViewBuilder
+    private var renderSurfaceView: some View {
+        if isFullscreenSurface {
+            VideoRenderContainerView(
+                renderView: playerStore.renderView,
+                onAttachedToWindow: handleRenderSurfaceAttached
+            )
+            .ignoresSafeArea(.all)
+        } else {
+            VideoRenderContainerView(
+                renderView: playerStore.renderView,
+                onAttachedToWindow: handleRenderSurfaceAttached,
+                onWillDetachFromWindow: handleRenderHostDetaching
+            )
+        }
+    }
+
+    private func handleRenderSurfaceAttached() {
+        playerStore.handleRenderSurfaceAttached()
+    }
+
+    private func handleRenderHostDetaching(_ host: VideoRenderHostView) {
+        playerStore.rescueRenderViewToPiPAnchorIfNeeded(from: host)
+    }
+
+    @ViewBuilder
     private var centerStatusOverlay: some View {
         switch playerStore.playbackState {
         case .connecting, .buffering:
@@ -182,9 +231,9 @@ struct LiveVideoPlayerView: View {
             .background(.ultraThinMaterial, in: .rect(cornerRadius: 12))
             .allowsHitTesting(false)
 
-        case .failed(let message):
+        case .failed(let message, let kind):
             VStack(spacing: 10) {
-                Label("Stream Unavailable", systemImage: "exclamationmark.triangle.fill")
+                Label(kind.alertTitle, systemImage: kind.symbolName)
                     .font(.subheadline)
                     .bold()
                     .foregroundStyle(Theme.warningAmber)
@@ -193,7 +242,7 @@ struct LiveVideoPlayerView: View {
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.85))
                     .multilineTextAlignment(.center)
-                    .lineLimit(2)
+                    .lineLimit(3)
 
                 HStack(spacing: 10) {
                     Button("Retry", systemImage: "arrow.clockwise", action: onRetry)

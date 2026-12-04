@@ -8,6 +8,7 @@ struct SportsGridSection: View {
     let events: [SportsEvent]
     let matchedChannelsByEventID: [String: [MatchedChannel]]
     var isResolvingChannels: Bool = false
+    var resolvedEventIDs: Set<String> = []
     let now: Date
 
     private var columns: [GridItem] {
@@ -98,7 +99,7 @@ struct SportsGridSection: View {
                         SportsEventCard(
                             event: event,
                             matchedChannels: matchedChannelsByEventID[event.id] ?? [],
-                            isResolvingChannels: isResolvingChannels,
+                            isResolvingChannels: isResolvingChannels && !resolvedEventIDs.contains(event.id),
                             now: now
                         )
                     }

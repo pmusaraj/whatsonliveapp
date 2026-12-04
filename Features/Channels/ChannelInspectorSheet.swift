@@ -28,7 +28,7 @@ struct ChannelInspectorSheet: View {
                     if let fps = channel.fpsHint {
                         LabeledContent("FPS Hint", value: "\(fps) fps")
                     }
-                    LabeledContent("Event / PPV Feed", value: channel.isEventChannel ? "Yes" : "No")
+                    LabeledContent("Event Feed", value: channel.isEventChannel ? "Yes" : "No")
                 }
             }
             .platformHideScrollBackground()

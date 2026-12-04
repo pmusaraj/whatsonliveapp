@@ -1,7 +1,7 @@
 import UIKit
 
 @MainActor
-final class LayoutObservingView: UIView {
+class LayoutObservingView: UIView {
     var onBoundsChange: (@MainActor (CGSize) -> Void)?
 
     private var lastReportedSize: CGSize = .zero
@@ -9,6 +9,10 @@ final class LayoutObservingView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         syncBackingScaleAndSubviews()
+        if window != nil {
+            setNeedsLayout()
+            layoutIfNeeded()
+        }
     }
 
     override func layoutSubviews() {

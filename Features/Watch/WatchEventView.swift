@@ -15,11 +15,7 @@ struct WatchEventView: View {
 
     @State private var currentEvent: SportsEvent
     @State private var selectedChannel: MatchedChannel?
-    @State private var isFullscreenPresented = false
-    #if !os(tvOS)
-    @State private var rotationState = RotationFullscreenState()
-    @State private var rotationDebounceTask: Task<Void, Never>?
-    #endif
+    @State private var fullscreenController = FullscreenPresentationController()
 
     init(initialEvent: SportsEvent) {
         self.initialEvent = initialEvent
@@ -42,8 +38,18 @@ struct WatchEventView: View {
         #if os(tvOS)
         true
         #else
-        horizontalSizeClass == .regular
+        !OrientationManager.isPhone && horizontalSizeClass == .regular
         #endif
+    }
+
+    private var isCurrentEventOwningPlayback: Bool {
+        guard playerStore.activeChannel != nil, playerStore.playbackState != .idle else {
+            return false
+        }
+        if case .event(let playingEvent) = playerStore.restoreDestination {
+            return playingEvent.id == currentEvent.id
+        }
+        return false
     }
 
     var body: some View {
@@ -57,13 +63,15 @@ struct WatchEventView: View {
                         matchedChannels: matchedChannels,
                         selectedChannel: selectedChannel,
                         hasConfiguredServers: !servers.isEmpty,
-                        isFullscreenPresented: isFullscreenPresented,
+                        isFullscreenPresented: fullscreenController.isFullscreenPresented,
                         now: now,
                         onSelectChannel: selectChannel,
                         onToggleFavorite: toggleFavorite,
                         onRetry: retryPlayback,
                         onNextChannel: playNextHealthyChannel,
-                        onToggleFullscreen: { enterFullscreen(isManual: true) },
+                        onToggleFullscreen: {
+                            fullscreenController.enterFullscreen(playerStore: playerStore, isManual: true)
+                        },
                         onOpenSettings: openSettings
                     )
                     #else
@@ -73,6 +81,7 @@ struct WatchEventView: View {
                         selectedChannel: selectedChannel,
                         otherLiveEvents: sportsGridStore.otherLiveEvents(excluding: currentEvent.id, at: now),
                         matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
+                        isBoundToActivePlayback: isCurrentEventOwningPlayback,
                         hasConfiguredServers: !servers.isEmpty,
                         now: now,
                         onSelectChannel: selectChannel,
@@ -80,7 +89,9 @@ struct WatchEventView: View {
                         onSelectOtherEvent: switchEvent,
                         onRetry: retryPlayback,
                         onNextChannel: playNextHealthyChannel,
-                        onToggleFullscreen: { enterFullscreen(isManual: true) },
+                        onToggleFullscreen: {
+                            fullscreenController.enterFullscreen(playerStore: playerStore, isManual: true)
+                        },
                         onOpenSettings: openSettings
                     )
                     #endif
@@ -89,13 +100,16 @@ struct WatchEventView: View {
                         event: currentEvent,
                         matchedChannels: matchedChannels,
                         selectedChannel: selectedChannel,
+                        isBoundToActivePlayback: isCurrentEventOwningPlayback,
                         hasConfiguredServers: !servers.isEmpty,
                         now: now,
                         onSelectChannel: selectChannel,
                         onToggleFavorite: toggleFavorite,
                         onRetry: retryPlayback,
                         onNextChannel: playNextHealthyChannel,
-                        onToggleFullscreen: { enterFullscreen(isManual: true) },
+                        onToggleFullscreen: {
+                            fullscreenController.enterFullscreen(playerStore: playerStore, isManual: true)
+                        },
                         onOpenSettings: openSettings
                     )
                 }
@@ -111,114 +125,38 @@ struct WatchEventView: View {
         .toolbar(.visible, for: .navigationBar)
         #endif
         .onAppear {
-            #if !os(tvOS)
-            OrientationManager.shared.beginObservingPhysicalRotation()
-            #endif
-            autoSelectTopChannelIfNeeded(startPlaybackIfNeeded: appStore.autoPlayTopChannel)
+            if isCurrentEventOwningPlayback {
+                selectedChannel = playerStore.activeChannel
+                autoSelectTopChannelIfNeeded(startPlaybackIfNeeded: false)
+                #if !os(tvOS)
+                if playerStore.isPiPActive || playerStore.isStartingPiP {
+                    playerStore.restoreFromPiPToInline()
+                }
+                #endif
+            } else {
+                autoSelectTopChannelIfNeeded(startPlaybackIfNeeded: appStore.autoPlayTopChannel)
+            }
         }
         .onChange(of: sportsGridStore.matchedChannelsByEventID) {
             autoSelectTopChannelIfNeeded(startPlaybackIfNeeded: playerStore.activeChannel == nil && appStore.autoPlayTopChannel)
         }
         .onChange(of: playerStore.activeChannel) {
-            if let active = playerStore.activeChannel {
+            if isCurrentEventOwningPlayback, let active = playerStore.activeChannel {
                 selectedChannel = active
             }
         }
-        .onChange(of: playerStore.isFullscreen) {
-            if !playerStore.isFullscreen {
-                isFullscreenPresented = false
-            }
-        }
-        .onDisappear {
-            #if !os(tvOS)
-            rotationDebounceTask?.cancel()
-            OrientationManager.shared.endObservingPhysicalRotation()
-            #endif
-            if !playerStore.isFullscreen && !playerStore.isPiPActive {
-                playerStore.stop()
-            }
-        }
-        #if !os(tvOS)
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-            if !isFullscreenPresented {
-                handleDeviceOrientationChange()
-            }
-        }
-        #endif
-        .fullScreenCover(isPresented: $isFullscreenPresented, onDismiss: handleFullscreenDismiss) {
-            FullscreenPlayerView(
-                channels: matchedChannels,
-                eventTitle: currentEvent.displayTitle,
-                competitionLabel: currentEvent.competitionLabel,
-                onSelectChannel: selectChannel,
-                onToggleFavorite: toggleFavorite,
-                onRetry: retryPlayback,
-                onNextChannel: playNextHealthyChannel,
-                onDismiss: { exitFullscreen(isManual: true) },
-                onDeviceOrientationChange: {
-                    #if !os(tvOS)
-                    handleDeviceOrientationChange()
-                    #endif
-                }
-            )
-        }
+        .fullscreenPlaybackPresentation(
+            controller: fullscreenController,
+            ownsActivePlayback: isCurrentEventOwningPlayback,
+            channels: matchedChannels,
+            eventTitle: currentEvent.displayTitle,
+            competitionLabel: currentEvent.competitionLabel,
+            onSelectChannel: selectChannel,
+            onToggleFavorite: toggleFavorite,
+            onRetry: retryPlayback,
+            onNextChannel: playNextHealthyChannel
+        )
     }
-
-    private func enterFullscreen(
-        preferred: FullscreenLandscapeTarget? = nil,
-        isManual: Bool = true
-    ) {
-        #if !os(tvOS)
-        if isManual && OrientationManager.isPhone {
-            rotationState.didManuallyEnterFullscreen(
-                currentOrientation: OrientationManager.physicalOrientation()
-            )
-        }
-        #endif
-        playerStore.isFullscreen = true
-        OrientationManager.shared.enterFullscreenLandscape(preferred: preferred)
-        isFullscreenPresented = true
-    }
-
-    private func exitFullscreen(isManual: Bool) {
-        #if !os(tvOS)
-        if isManual && OrientationManager.isPhone {
-            rotationState.didManuallyExitFullscreen(
-                currentOrientation: OrientationManager.physicalOrientation()
-            )
-        }
-        #endif
-        playerStore.isFullscreen = false
-        OrientationManager.shared.exitFullscreen()
-        isFullscreenPresented = false
-    }
-
-    private func handleFullscreenDismiss() {
-        playerStore.isFullscreen = false
-        OrientationManager.shared.exitFullscreen()
-    }
-
-    #if !os(tvOS)
-    private func handleDeviceOrientationChange() {
-        guard OrientationManager.isPhone else { return }
-        rotationDebounceTask?.cancel()
-        rotationDebounceTask = Task {
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled else { return }
-            let physical = OrientationManager.physicalOrientation()
-            switch rotationState.handlePhysicalOrientation(physical, isFullscreen: isFullscreenPresented) {
-            case .none:
-                break
-            case .enterFullscreen(let target):
-                guard playerStore.activeChannel != nil, !isFullscreenPresented else { return }
-                enterFullscreen(preferred: target, isManual: false)
-            case .exitFullscreen:
-                guard isFullscreenPresented else { return }
-                exitFullscreen(isManual: false)
-            }
-        }
-    }
-    #endif
 
     private func selectChannel(_ channel: MatchedChannel) {
         selectedChannel = channel
@@ -228,7 +166,8 @@ struct WatchEventView: View {
             server: server,
             engineType: appStore.preferredEngine,
             autoDeinterlace: appStore.hardwareDeinterlace,
-            allowsPiP: appStore.backgroundPiPEnabled
+            allowsPiP: appStore.backgroundPiPEnabled,
+            restoreDestination: .event(currentEvent)
         )
     }
 
@@ -249,7 +188,7 @@ struct WatchEventView: View {
             selectedChannel = refreshed
         } else if selectedChannel == nil, let first = ranked.first {
             selectedChannel = first
-            if startPlaybackIfNeeded {
+            if startPlaybackIfNeeded && playerStore.activeChannel == nil {
                 selectChannel(first)
             }
         } else if startPlaybackIfNeeded, let current = selectedChannel, playerStore.activeChannel == nil {

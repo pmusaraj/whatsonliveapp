@@ -28,6 +28,10 @@ extension View {
         #endif
     }
 
+    func platformTabBarBottomClearance() -> some View {
+        modifier(TabBarBottomClearanceModifier())
+    }
+
     @ViewBuilder
     func platformVisibleScrollBackground() -> some View {
         #if os(tvOS)

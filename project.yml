@@ -5,12 +5,9 @@ options:
     iOS: '26.0'
     tvOS: '26.0'
 packages:
-  MobileVLCKit:
-    url: https://github.com/showbie/MobileVLCKit-SPM.git
-    exactVersion: 3.7.3
-  VLCKitSPM:
-    url: https://github.com/tylerjonesio/vlckit-spm.git
-    exactVersion: 3.6.0
+  VLCKit:
+    url: https://github.com/videolan/vlckit.git
+    exactVersion: 4.0.0-a26
 settings:
   base:
     SWIFT_VERSION: '6.0'
@@ -67,8 +64,8 @@ targets:
         UIBackgroundModes:
           - audio
     dependencies:
-      - package: MobileVLCKit
-        product: MobileVLCKit
+      - package: VLCKit
+        product: VLCKit
     postBuildScripts:
       - name: Prepare Embedded Frameworks for App Store
         script: '"${SRCROOT}/Scripts/prepare_embedded_frameworks.sh"'
@@ -79,8 +76,8 @@ targets:
         DEVELOPMENT_TEAM: M4XMDAF939
         TARGETED_DEVICE_FAMILY: '1,2'
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: '1.1.0'
-        CURRENT_PROJECT_VERSION: '1'
+        MARKETING_VERSION: '1.1.5'
+        CURRENT_PROJECT_VERSION: '2'
   WhatsOnLiveTV:
     type: application
     platform: tvOS
@@ -115,8 +112,8 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
     dependencies:
-      - package: VLCKitSPM
-        product: VLCKitSPM
+      - package: VLCKit
+        product: VLCKit
     postBuildScripts:
       - name: Prepare Embedded Frameworks for App Store
         script: '"${SRCROOT}/Scripts/prepare_embedded_frameworks.sh"'
@@ -127,8 +124,8 @@ targets:
         DEVELOPMENT_TEAM: M4XMDAF939
         TARGETED_DEVICE_FAMILY: '3'
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: '1.1.0'
-        CURRENT_PROJECT_VERSION: '1'
+        MARKETING_VERSION: '1.1.5'
+        CURRENT_PROJECT_VERSION: '2'
   WhatsOnLiveTests:
     type: bundle.unit-test
     platform: iOS

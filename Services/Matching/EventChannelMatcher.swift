@@ -17,6 +17,9 @@ actor EventChannelMatcher {
         var results: [String: [MatchedChannel]] = [:]
 
         for event in events {
+            if Task.isCancelled {
+                return [:]
+            }
             var matched: [MatchedChannel] = []
             var seenChannelIDs = Set<String>()
 

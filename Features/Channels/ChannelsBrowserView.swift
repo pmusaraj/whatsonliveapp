@@ -2,9 +2,12 @@ import SwiftData
 import SwiftUI
 
 struct ChannelsBrowserView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.modelContext) private var modelContext
     @Environment(AppStore.self) private var appStore
     @Environment(ServerStore.self) private var serverStore
+    @Environment(PlayerStore.self) private var playerStore
 
     @Query(sort: \XtreamServer.createdAt) private var servers: [XtreamServer]
 
@@ -14,13 +17,30 @@ struct ChannelsBrowserView: View {
     @State private var tvSession: TVChannelSession?
     #else
     @State private var isSearchPresented = false
-    @State private var playingChannel: LiveChannel?
+    @State private var playingItem: ChannelBrowserItem?
+    @State private var inlineDrawerChannels: [MatchedChannel] = []
+    @State private var isInlineSurfaceSuppressed = false
+    @State private var pipHandoffTask: Task<Void, Never>?
     #endif
     @State private var inspectedChannel: LiveChannel?
 
     private var serversByID: [UUID: XtreamServer] {
         Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
     }
+
+    private var activePlayingChannelID: String? {
+        #if os(tvOS)
+        nil
+        #else
+        playingItem?.id
+        #endif
+    }
+
+    #if !os(tvOS)
+    private var usesRegularWidthMetrics: Bool {
+        horizontalSizeClass == .regular
+    }
+    #endif
 
     private var shouldLoadCatalog: Bool {
         #if os(tvOS)
@@ -51,161 +71,204 @@ struct ChannelsBrowserView: View {
     }
 
     private var browserContent: some View {
-            VStack(spacing: 0) {
-                #if !os(tvOS)
-                EditorialScreenHeader(title: "Channels") {
-                    if !servers.isEmpty {
-                        EditorialHeaderIconButton(
-                            title: "Search Channels",
-                            systemImage: "magnifyingglass",
-                            isActive: isSearchPresented || !searchText.isEmpty,
-                            action: toggleSearch
+        VStack(spacing: 0) {
+            #if !os(tvOS)
+            EditorialScreenHeader(title: "Channels") {
+                if !servers.isEmpty {
+                    EditorialHeaderIconButton(
+                        title: "Search Channels",
+                        systemImage: "magnifyingglass",
+                        isActive: isSearchPresented || !searchText.isEmpty,
+                        action: toggleSearch
+                    )
+                }
+            } filterBar: {
+                if !servers.isEmpty {
+                    if isSearchPresented || !searchText.isEmpty {
+                        EditorialSearchBar(
+                            text: $searchText,
+                            prompt: "Search channels, categories, EPG",
+                            isPresented: $isSearchPresented
                         )
                     }
-                } filterBar: {
-                    if !servers.isEmpty {
-                        if isSearchPresented || !searchText.isEmpty {
-                            EditorialSearchBar(
-                                text: $searchText,
-                                prompt: "Search channels, categories, EPG",
-                                isPresented: $isSearchPresented
-                            )
-                        }
 
-                        ChannelFilterBar(
+                    ChannelFilterBar(
+                        serverOptions: viewModel.serverOptions,
+                        selectedServerID: viewModel.selectedServerID,
+                        scope: viewModel.scope,
+                        visibleCount: viewModel.visibleCount,
+                        categoryOptions: viewModel.categoryOptions,
+                        onSelectServer: viewModel.updateServer,
+                        onSelectScope: viewModel.updateScope
+                    )
+                }
+            }
+            #endif
+
+            Group {
+                if servers.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Xtream Servers", systemImage: "tv")
+                    } description: {
+                        Text("Add an Xtream server in Settings to browse your live channels.")
+                    } actions: {
+                        Button("Go to Settings") {
+                            appStore.selectedTab = .settings
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    #if os(tvOS)
+                    let listSpacing: CGFloat = 10
+                    #else
+                    let listSpacing: CGFloat = 0
+                    #endif
+
+                    VStack(spacing: listSpacing) {
+                        #if os(tvOS)
+                        TVChannelsFilterBar(
                             serverOptions: viewModel.serverOptions,
                             selectedServerID: viewModel.selectedServerID,
                             scope: viewModel.scope,
                             visibleCount: viewModel.visibleCount,
                             categoryOptions: viewModel.categoryOptions,
                             onSelectServer: viewModel.updateServer,
-                            onSelectScope: viewModel.updateScope
+                            onSelectScope: viewModel.updateScope,
+                            onOpenSearch: { appStore.selectedTab = .search }
                         )
-                    }
-                }
-                #endif
+                        #else
+                        if let playingItem, !isInlineSurfaceSuppressed {
+                            let subtitle = playingItem.categoryName.isEmpty
+                                ? playingItem.serverName
+                                : "\(playingItem.serverName) · \(playingItem.categoryName)"
+                            let drawerChannels = inlineDrawerChannels.isEmpty
+                                ? fallbackDrawerChannels(for: playingItem.id)
+                                : inlineDrawerChannels
 
-                Group {
-                    if servers.isEmpty {
-                        ContentUnavailableView {
-                            Label("No Xtream Servers", systemImage: "tv")
-                        } description: {
-                            Text("Add an Xtream server in Settings to browse your live channels.")
-                        } actions: {
-                            Button("Go to Settings") {
-                                appStore.selectedTab = .settings
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    } else {
-                        VStack(spacing: 10) {
-                            #if os(tvOS)
-                            TVChannelsFilterBar(
-                                serverOptions: viewModel.serverOptions,
-                                selectedServerID: viewModel.selectedServerID,
-                                scope: viewModel.scope,
-                                visibleCount: viewModel.visibleCount,
-                                categoryOptions: viewModel.categoryOptions,
-                                onSelectServer: viewModel.updateServer,
-                                onSelectScope: viewModel.updateScope,
-                                onOpenSearch: { appStore.selectedTab = .search }
-                            )
-                            #endif
-
-                            if viewModel.displayedItems.isEmpty {
-                                if !searchText.isEmpty {
-                                    ContentUnavailableView.search(text: searchText)
-                                } else {
-                                    ContentUnavailableView {
-                                        Label("No Channels in Filter", systemImage: "line.3.horizontal.decrease.circle")
-                                    } description: {
-                                        Text("No channels match this filter.")
-                                    }
+                            ChannelInlinePlayerBar(
+                                channel: playingItem,
+                                subtitle: subtitle,
+                                channels: drawerChannels,
+                                isRegularWidth: usesRegularWidthMetrics,
+                                ownsActivePlayback: playerStore.restoreDestination == .channels(channelID: playingItem.id),
+                                onSelectChannel: selectMatchedChannel,
+                                onToggleFavorite: toggleFavoriteFromDrawer,
+                                onRetry: retryInlinePlayback,
+                                onNextChannel: playNextChannel,
+                                onClose: stopInlinePlayback,
+                                onOpenSettings: {
+                                    appStore.selectedTab = .settings
                                 }
+                            )
+                        }
+                        #endif
+
+                        if viewModel.displayedItems.isEmpty {
+                            if !searchText.isEmpty {
+                                ContentUnavailableView.search(text: searchText)
                             } else {
-                                ChannelBrowserListView(
-                                    items: viewModel.displayedItems,
-                                    onPlay: { item in
-                                        #if os(tvOS)
-                                        tvSession = TVChannelSession.build(
-                                            initialChannelID: item.id,
-                                            orderedChannelIDs: viewModel.filteredItems.map(\.id),
-                                            contextTitle: viewModel.playbackContextTitle,
-                                            modelContext: modelContext,
-                                            serversByID: serversByID
-                                        )
-                                        #else
-                                        playingChannel = fetchChannel(id: item.id)
-                                        #endif
-                                    },
-                                    onInspect: { item in
-                                        inspectedChannel = fetchChannel(id: item.id)
-                                    },
-                                    onToggleFavorite: { item in
-                                        viewModel.applyFavorite(channelID: item.id, isFavorite: !item.isFavorite)
-                                        serverStore.toggleFavorite(channelID: item.id, modelContext: modelContext)
-                                    },
-                                    onRowAppear: { id in
-                                        viewModel.loadMoreIfNeeded(currentItemID: id)
-                                    }
-                                )
+                                ContentUnavailableView {
+                                    Label("No Channels in Filter", systemImage: "line.3.horizontal.decrease.circle")
+                                } description: {
+                                    Text("No channels match this filter.")
+                                }
                             }
+                        } else {
+                            ChannelBrowserListView(
+                                items: viewModel.displayedItems,
+                                playingChannelID: activePlayingChannelID,
+                                onPlay: { item in
+                                    #if os(tvOS)
+                                    tvSession = TVChannelSession.build(
+                                        initialChannelID: item.id,
+                                        orderedChannelIDs: viewModel.filteredItems.map(\.id),
+                                        contextTitle: viewModel.playbackContextTitle,
+                                        modelContext: modelContext,
+                                        serversByID: serversByID
+                                    )
+                                    #else
+                                    playBrowserItem(item)
+                                    #endif
+                                },
+                                onInspect: { item in
+                                    inspectedChannel = fetchChannel(id: item.id)
+                                },
+                                onToggleFavorite: { item in
+                                    let nextFavorite = !item.isFavorite
+                                    viewModel.applyFavorite(channelID: item.id, isFavorite: nextFavorite)
+                                    serverStore.toggleFavorite(channelID: item.id, modelContext: modelContext)
+                                    #if !os(tvOS)
+                                    syncFavoriteState(channelID: item.id, isFavorite: nextFavorite)
+                                    #endif
+                                },
+                                onRowAppear: { id in
+                                    viewModel.loadMoreIfNeeded(currentItemID: id)
+                                }
+                            )
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background(Theme.canvasBackground)
-            #if !os(tvOS)
-            .animation(.snappy(duration: 0.2), value: isSearchPresented)
-            #endif
-            .task(id: catalogLoadTrigger) {
-                guard shouldLoadCatalog else { return }
-                viewModel.loadIfNeeded(
-                    from: modelContext,
-                    catalogRevision: serverStore.catalogRevision,
-                    showAdultContent: appStore.showAdultContent
-                )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Theme.canvasBackground)
+        #if !os(tvOS)
+        .animation(.snappy(duration: 0.2), value: isSearchPresented)
+        #endif
+        .task(id: catalogLoadTrigger) {
+            guard shouldLoadCatalog else { return }
+            viewModel.loadIfNeeded(
+                from: modelContext,
+                catalogRevision: serverStore.catalogRevision,
+                showAdultContent: appStore.showAdultContent
+            )
+        }
+        .task(id: searchText) {
+            if !searchText.isEmpty {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
             }
-            .task(id: searchText) {
-                if !searchText.isEmpty {
-                    try? await Task.sleep(for: .milliseconds(120))
-                    guard !Task.isCancelled else { return }
-                }
-                viewModel.updateSearchQuery(searchText)
+            viewModel.updateSearchQuery(searchText)
+        }
+        .onChange(of: appStore.showAdultContent) {
+            viewModel.updateShowAdultContent(appStore.showAdultContent)
+        }
+        .onChange(of: serverStore.favoritesRevision) {
+            if let change = serverStore.lastFavoriteChange {
+                viewModel.applyFavorite(channelID: change.channelID, isFavorite: change.isFavorite)
+                #if !os(tvOS)
+                syncFavoriteState(channelID: change.channelID, isFavorite: change.isFavorite)
+                #endif
             }
-            .onChange(of: appStore.showAdultContent) {
-                viewModel.updateShowAdultContent(appStore.showAdultContent)
-            }
-            .onChange(of: serverStore.favoritesRevision) {
-                if let change = serverStore.lastFavoriteChange {
-                    viewModel.applyFavorite(channelID: change.channelID, isFavorite: change.isFavorite)
-                }
-            }
-            #if os(tvOS)
-            .fullScreenCover(item: $tvSession) { session in
-                TVDirectChannelPlayerView(
-                    session: session,
-                    serversByID: serversByID.mapValues { $0.toSummary() },
-                    onFavoriteToggled: { channelID, isFavorite in
-                        viewModel.applyFavorite(channelID: channelID, isFavorite: isFavorite)
-                    },
-                    onDismiss: { tvSession = nil }
-                )
-            }
-            #else
-            .sheet(item: $playingChannel) { channel in
-                if let server = serversByID[channel.serverID] {
-                    WatchChannelSheet(channel: channel, server: server)
-                }
-            }
-            #endif
-            .sheet(item: $inspectedChannel) { channel in
-                ChannelInspectorSheet(
-                    channel: channel,
-                    serverName: serversByID[channel.serverID]?.name ?? "Xtream Server"
-                )
-            }
+        }
+        #if os(tvOS)
+        .fullScreenCover(item: $tvSession) { session in
+            TVDirectChannelPlayerView(
+                session: session,
+                serversByID: serversByID.mapValues { $0.toSummary() },
+                onFavoriteToggled: { channelID, isFavorite in
+                    viewModel.applyFavorite(channelID: channelID, isFavorite: isFavorite)
+                },
+                onDismiss: { tvSession = nil }
+            )
+        }
+        #else
+        .onChange(of: appStore.selectedTab) { oldTab, newTab in
+            handleTabChange(from: oldTab, to: newTab)
+        }
+        .onChange(of: playerStore.activeChannel?.id) {
+            syncInlineStateWithPlayerStore()
+        }
+        .onChange(of: playerStore.playbackState) {
+            syncInlineStateWithPlayerStore()
+        }
+        #endif
+        .sheet(item: $inspectedChannel) { channel in
+            ChannelInspectorSheet(
+                channel: channel,
+                serverName: serversByID[channel.serverID]?.name ?? "Xtream Server"
+            )
+        }
     }
 
     private func fetchChannel(id channelID: String) -> LiveChannel? {
@@ -224,6 +287,274 @@ struct ChannelsBrowserView: View {
         } else {
             isSearchPresented = true
         }
+    }
+
+    private func fallbackDrawerChannels(for channelID: String) -> [MatchedChannel] {
+        if let active = playerStore.activeChannel, active.channel.id == channelID {
+            return [active]
+        }
+        return []
+    }
+
+    private func playBrowserItem(_ item: ChannelBrowserItem) {
+        guard let channel = fetchChannel(id: item.id),
+              let server = serversByID[channel.serverID] else {
+            return
+        }
+        let matched = makeMatchedChannel(for: channel, server: server)
+        let drawer = buildDrawerChannels(around: item, activeMatched: matched)
+        startInlinePlayback(item: item, matched: matched, drawerChannels: drawer)
+    }
+
+    private func selectMatchedChannel(_ matched: MatchedChannel) {
+        let item = viewModel.item(for: matched.channel.id) ?? makeBrowserItem(from: matched)
+        let drawer = inlineDrawerChannels.contains(where: { $0.id == matched.id })
+            ? inlineDrawerChannels
+            : buildDrawerChannels(around: item, activeMatched: matched)
+        startInlinePlayback(item: item, matched: matched, drawerChannels: drawer)
+    }
+
+    private func startInlinePlayback(
+        item: ChannelBrowserItem,
+        matched: MatchedChannel,
+        drawerChannels: [MatchedChannel]
+    ) {
+        guard let server = serversByID[matched.channel.serverID] else { return }
+        pipHandoffTask?.cancel()
+        pipHandoffTask = nil
+        isInlineSurfaceSuppressed = false
+        setPlayingItem(item)
+        inlineDrawerChannels = drawerChannels
+        playerStore.zap(
+            to: matched,
+            server: server.toSummary(),
+            engineType: appStore.preferredEngine,
+            autoDeinterlace: appStore.hardwareDeinterlace,
+            allowsPiP: appStore.backgroundPiPEnabled,
+            restoreDestination: .channels(channelID: matched.channel.id)
+        )
+    }
+
+    private func stopInlinePlayback() {
+        pipHandoffTask?.cancel()
+        pipHandoffTask = nil
+        isInlineSurfaceSuppressed = false
+        setPlayingItem(nil)
+        inlineDrawerChannels = []
+        playerStore.stop()
+    }
+
+    private func retryInlinePlayback() {
+        playerStore.retryCurrentChannel(
+            serversByID: serversByID.mapValues { $0.toSummary() },
+            engineType: appStore.preferredEngine,
+            autoDeinterlace: appStore.hardwareDeinterlace,
+            allowsPiP: appStore.backgroundPiPEnabled
+        )
+    }
+
+    private func playNextChannel() {
+        let candidates = inlineDrawerChannels
+        guard !candidates.isEmpty,
+              let next = playerStore.healthTracker.nextHealthyChannel(
+                  after: playerStore.activeChannel?.channel.id,
+                  in: candidates
+              ) else {
+            return
+        }
+        selectMatchedChannel(next)
+    }
+
+    private func toggleFavoriteFromDrawer(_ matched: MatchedChannel) {
+        let nextFavorite = !matched.channel.isFavorite
+        viewModel.applyFavorite(channelID: matched.channel.id, isFavorite: nextFavorite)
+        serverStore.toggleFavorite(channelID: matched.channel.id, modelContext: modelContext)
+        syncFavoriteState(channelID: matched.channel.id, isFavorite: nextFavorite)
+    }
+
+    private func syncFavoriteState(channelID: String, isFavorite: Bool) {
+        if var current = playingItem, current.id == channelID, current.isFavorite != isFavorite {
+            current.isFavorite = isFavorite
+            playingItem = current
+        }
+        if let index = inlineDrawerChannels.firstIndex(where: { $0.channel.id == channelID }),
+           inlineDrawerChannels[index].channel.isFavorite != isFavorite {
+            inlineDrawerChannels[index] = inlineDrawerChannels[index].withFavorite(isFavorite)
+        }
+        if let active = playerStore.activeChannel,
+           active.channel.id == channelID,
+           active.channel.isFavorite != isFavorite {
+            playerStore.activeChannel = active.withFavorite(isFavorite)
+        }
+    }
+
+    private func setPlayingItem(_ item: ChannelBrowserItem?) {
+        if reduceMotion {
+            playingItem = item
+        } else {
+            withAnimation(.snappy(duration: 0.25)) {
+                playingItem = item
+            }
+        }
+    }
+
+    private func handleTabChange(from oldTab: AppTab, to newTab: AppTab) {
+        if oldTab == .channels && newTab != .channels {
+            guard let playingID = playingItem?.id,
+                  playerStore.activeChannel?.channel.id == playingID,
+                  playerStore.restoreDestination == .channels(channelID: playingID) else {
+                return
+            }
+
+            pipHandoffTask?.cancel()
+            pipHandoffTask = nil
+            let startedPiP = playerStore.transitionToPiPOnScreenExit()
+            if startedPiP {
+                isInlineSurfaceSuppressed = true
+            } else {
+                setPlayingItem(nil)
+                inlineDrawerChannels = []
+                isInlineSurfaceSuppressed = false
+            }
+        } else if oldTab != .channels && newTab == .channels {
+            pipHandoffTask?.cancel()
+            pipHandoffTask = nil
+            guard case .channels(let channelID) = playerStore.restoreDestination,
+                  let active = playerStore.activeChannel,
+                  active.channel.id == channelID,
+                  playerStore.playbackState != .idle else {
+                return
+            }
+
+            if playingItem?.id != channelID {
+                let resolved = viewModel.item(for: channelID) ?? makeBrowserItem(from: active)
+                setPlayingItem(resolved)
+                if inlineDrawerChannels.isEmpty {
+                    inlineDrawerChannels = [active]
+                }
+            }
+            isInlineSurfaceSuppressed = false
+            if playerStore.isPiPActive || playerStore.isStartingPiP {
+                pipHandoffTask = Task {
+                    try? await Task.sleep(for: .milliseconds(60))
+                    guard !Task.isCancelled, appStore.selectedTab == .channels else { return }
+                    playerStore.restoreFromPiPToInline()
+                }
+            }
+        }
+    }
+
+    private func syncInlineStateWithPlayerStore() {
+        guard let active = playerStore.activeChannel, playerStore.playbackState != .idle else {
+            pipHandoffTask?.cancel()
+            pipHandoffTask = nil
+            setPlayingItem(nil)
+            inlineDrawerChannels = []
+            isInlineSurfaceSuppressed = false
+            return
+        }
+
+        if case .channels(let channelID) = playerStore.restoreDestination,
+           active.channel.id == channelID {
+            if appStore.selectedTab == .channels && playingItem?.id != channelID {
+                let resolved = viewModel.item(for: channelID) ?? makeBrowserItem(from: active)
+                setPlayingItem(resolved)
+                if inlineDrawerChannels.isEmpty {
+                    inlineDrawerChannels = [active]
+                }
+            }
+        } else {
+            pipHandoffTask?.cancel()
+            pipHandoffTask = nil
+            setPlayingItem(nil)
+            inlineDrawerChannels = []
+            isInlineSurfaceSuppressed = false
+        }
+    }
+
+    private func buildDrawerChannels(
+        around item: ChannelBrowserItem,
+        activeMatched: MatchedChannel
+    ) -> [MatchedChannel] {
+        let sourceItems = viewModel.filteredItems
+        let windowItems: [ChannelBrowserItem]
+        if let index = sourceItems.firstIndex(where: { $0.id == item.id }) {
+            let halfWindow = 20
+            let start = max(0, index - halfWindow)
+            let end = min(sourceItems.count, index + halfWindow)
+            windowItems = Array(sourceItems[start..<end])
+        } else {
+            windowItems = [item]
+        }
+
+        let targetIDs = Set(windowItems.map(\.id))
+        let serverIDs = Set(windowItems.map(\.serverID))
+        let descriptor: FetchDescriptor<LiveChannel>
+        if serverIDs.count == 1, let targetServerID = serverIDs.first {
+            descriptor = FetchDescriptor<LiveChannel>(
+                predicate: #Predicate { $0.serverID == targetServerID }
+            )
+        } else {
+            descriptor = FetchDescriptor<LiveChannel>()
+        }
+
+        let fetchedChannels = (try? modelContext.fetch(descriptor)) ?? []
+        var channelsByID: [String: LiveChannel] = [:]
+        channelsByID.reserveCapacity(targetIDs.count)
+        for fetched in fetchedChannels where targetIDs.contains(fetched.id) {
+            channelsByID[fetched.id] = fetched
+        }
+
+        var matchedList = windowItems.compactMap { windowItem -> MatchedChannel? in
+            if windowItem.id == activeMatched.channel.id {
+                return activeMatched
+            }
+            guard let fetched = channelsByID[windowItem.id],
+                  let server = serversByID[fetched.serverID] else {
+                return nil
+            }
+            return makeMatchedChannel(for: fetched, server: server)
+        }
+
+        if !matchedList.contains(where: { $0.id == activeMatched.id }) {
+            matchedList.insert(activeMatched, at: 0)
+        }
+        return matchedList
+    }
+
+    private func makeMatchedChannel(for channel: LiveChannel, server: XtreamServer) -> MatchedChannel {
+        MatchedChannel(
+            id: "direct:\(channel.id)",
+            channel: channel.toSnapshot(),
+            serverName: server.name,
+            serverColorToken: server.colorToken,
+            preferredFormat: server.preferredFormat,
+            matchTier: .networkMatch,
+            matchReason: channel.categoryName.isEmpty ? "Live channel" : channel.categoryName,
+            score: 0
+        )
+    }
+
+    private func makeBrowserItem(from matched: MatchedChannel) -> ChannelBrowserItem {
+        let snapshot = matched.channel
+        return ChannelBrowserItem(
+            id: snapshot.id,
+            serverID: snapshot.serverID,
+            serverName: matched.serverName,
+            serverColorToken: matched.serverColorToken,
+            name: snapshot.name,
+            categoryID: snapshot.categoryID,
+            categoryKey: "\(snapshot.serverID.uuidString):\(snapshot.categoryID)",
+            categoryName: snapshot.categoryName,
+            epgChannelID: snapshot.epgChannelID,
+            iconURL: snapshot.iconURL,
+            region: snapshot.region,
+            resolutionLabel: snapshot.resolutionTier.badgeLabel,
+            fpsLabel: snapshot.fpsHint.map { "\($0)fps" },
+            isAdult: false,
+            isFavorite: snapshot.isFavorite,
+            searchableText: ""
+        )
     }
     #endif
 }

@@ -12,6 +12,7 @@ struct FullscreenPlayerView: View {
     let onRetry: () -> Void
     let onNextChannel: () -> Void
     let onDismiss: () -> Void
+    var onPresented: (() -> Void)? = nil
     var onDeviceOrientationChange: (() -> Void)? = nil
 
     @State private var isDrawerOpen = false
@@ -28,6 +29,9 @@ struct FullscreenPlayerView: View {
             onNextChannel: onNextChannel,
             onDismiss: closeFullscreen
         )
+        .onAppear {
+            onPresented?()
+        }
         #else
         ZStack(alignment: .trailing) {
             LiveVideoPlayerView(
@@ -56,14 +60,14 @@ struct FullscreenPlayerView: View {
         .background(Color.black.ignoresSafeArea())
         .platformStatusBarHidden()
         .onAppear {
+            onPresented?()
             OrientationManager.shared.beginObservingPhysicalRotation()
-            if OrientationManager.shared.allowedOrientations != .landscape {
+            if playerStore.isFullscreen && !playerStore.isExitingFullscreen && OrientationManager.shared.allowedOrientations != .landscape {
                 OrientationManager.shared.enterFullscreenLandscape()
             }
         }
         .onDisappear {
             OrientationManager.shared.endObservingPhysicalRotation()
-            OrientationManager.shared.exitFullscreen()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
             onDeviceOrientationChange?()
@@ -73,8 +77,6 @@ struct FullscreenPlayerView: View {
 
     private func closeFullscreen() {
         isDrawerOpen = false
-        OrientationManager.shared.exitFullscreen()
-        playerStore.isFullscreen = false
         onDismiss()
     }
 

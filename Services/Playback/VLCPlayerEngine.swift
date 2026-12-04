@@ -1,16 +1,25 @@
-import CoreMedia
-#if os(tvOS)
-@preconcurrency import VLCKitSPM
-#else
-@preconcurrency import MobileVLCKit
+#if !os(tvOS)
+import AVKit
 #endif
+import CoreMedia
 import UIKit
+@preconcurrency import VLCKit
 
 @MainActor
 final class VLCPlayerEngine: NSObject, PlaybackEngine, VLCMediaPlayerDelegate {
     let engineType: PlaybackEngineType = .vlc
 
-    private let containerView = LayoutObservingView()
+    #if !os(tvOS)
+    private let pipMediaController = VLCPiPMediaController()
+    private let containerView: VLCVideoDrawableView
+    private weak var pipWindowController: (any VLCPictureInPictureWindowControlling)?
+    private var allowsPiP = false
+    private var isPiPActive = false
+    private var isStoppingPiPProgrammatically = false
+    #else
+    private let containerView = VLCVideoDrawableView()
+    #endif
+
     var renderView: UIView { containerView }
 
     weak var delegate: PlaybackEngineDelegate?
@@ -28,33 +37,80 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine, VLCMediaPlayerDelegate {
     }
 
     var isPiPSupported: Bool {
+        #if os(tvOS)
         false
+        #else
+        AVPictureInPictureController.isPictureInPictureSupported()
+        #endif
     }
 
     private var mediaPlayer: VLCMediaPlayer?
     private var telemetryTask: Task<Void, Never>?
+    private var transitionResumeTask: Task<Void, Never>?
     private var isStopping = false
+    private var isPausedByUser = false
+    private var shouldResumeAfterAudioInterruption = false
     private var hasStartedPlaying = false
+    private var hasObservedOpening = false
+    private var hasNotifiedFailureForCurrentLoad = false
     private var autoDeinterlace = true
     private var lastReportedState: PlaybackState = .idle
     private var lastTimeAdvancedAt: ContinuousClock.Instant?
+    private var transitionResumeDeadline: ContinuousClock.Instant?
+    private let audioSessionObserver = AudioSessionObserver()
 
     override init() {
+        #if !os(tvOS)
+        self.containerView = VLCVideoDrawableView(mediaController: pipMediaController)
+        #endif
         super.init()
         containerView.backgroundColor = .black
         containerView.clipsToBounds = true
         containerView.onBoundsChange = { [weak self] _ in
             self?.applyAspectMode()
         }
+
+        #if !os(tvOS)
+        pipMediaController.configure(
+            onPlay: { [weak self] in
+                guard let self, !self.isStopping else { return }
+                self.play()
+            },
+            onPause: { [weak self] in
+                guard let self, !self.isStopping else { return }
+                self.pause()
+                self.reportState(.paused)
+            }
+        )
+        containerView.setOnPictureInPictureReady { [weak self] controller in
+            self?.handlePiPWindowControllerReady(controller)
+        }
+        #endif
     }
 
     func load(_ request: PlaybackRequest) async {
         await stopAndTeardown()
         isStopping = false
+        isPausedByUser = false
+        shouldResumeAfterAudioInterruption = false
         hasStartedPlaying = false
+        hasObservedOpening = false
+        hasNotifiedFailureForCurrentLoad = false
         lastReportedState = .idle
         lastTimeAdvancedAt = nil
+        transitionResumeDeadline = nil
+        transitionResumeTask?.cancel()
+        transitionResumeTask = nil
         autoDeinterlace = request.autoDeinterlace
+
+        #if !os(tvOS)
+        allowsPiP = request.allowsPiP
+        isPiPActive = false
+        isStoppingPiPProgrammatically = false
+        pipWindowController = nil
+        pipMediaController.setPlaying(false)
+        containerView.setAllowsAutomaticPiP(request.allowsPiP)
+        #endif
 
         AudioSessionConfigurator.activatePlaybackSession()
         reportState(.connecting)
@@ -69,7 +125,10 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine, VLCMediaPlayerDelegate {
             ? VLCMediaPlayer()
             : VLCMediaPlayer(options: playerOptions)
 
-        let media = VLCMedia(url: request.url)
+        guard let media = VLCMedia(url: request.url) else {
+            delegate?.engineDidFail(message: "Could not initialize stream media.", recoverable: false)
+            return
+        }
         media.addOption(":network-caching=1000")
         media.addOption(":http-reconnect=true")
         media.addOption(":clock-jitter=0")
@@ -88,39 +147,72 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine, VLCMediaPlayerDelegate {
         player.drawable = containerView
         player.media = media
         player.audio?.isMuted = isMuted
-        #if !os(tvOS)
         applyDeinterlaceSetting(enabled: request.autoDeinterlace, on: player)
-        #endif
 
         mediaPlayer = player
         applyAspectMode()
+        audioSessionObserver.start { [weak self] event in
+            self?.handleAudioSessionEvent(event)
+        }
         player.play()
         startTelemetryPolling(for: player)
     }
 
     private func applyDeinterlaceSetting(enabled: Bool, on player: VLCMediaPlayer) {
-        #if os(tvOS)
-        player.setDeinterlaceFilter(enabled ? "yadif2x" : nil)
-        #else
         player.setDeinterlace(enabled ? .auto : .off, withFilter: "yadif2x")
-        #endif
     }
 
     func play() {
+        isPausedByUser = false
+        shouldResumeAfterAudioInterruption = false
         mediaPlayer?.play()
+        #if !os(tvOS)
+        syncPiPPlaybackState(isPlaying: true)
+        #endif
     }
 
     func pause() {
+        isPausedByUser = true
+        shouldResumeAfterAudioInterruption = false
+        transitionResumeDeadline = nil
+        transitionResumeTask?.cancel()
+        transitionResumeTask = nil
         mediaPlayer?.pause()
+        #if !os(tvOS)
+        syncPiPPlaybackState(isPlaying: false)
+        #endif
     }
 
     func stopAndTeardown() async {
         isStopping = true
+        isPausedByUser = false
+        shouldResumeAfterAudioInterruption = false
+        audioSessionObserver.stop()
         hasStartedPlaying = false
+        hasObservedOpening = false
+        hasNotifiedFailureForCurrentLoad = false
         lastReportedState = .idle
         lastTimeAdvancedAt = nil
+        transitionResumeDeadline = nil
+        transitionResumeTask?.cancel()
+        transitionResumeTask = nil
         telemetryTask?.cancel()
         telemetryTask = nil
+
+        #if !os(tvOS)
+        allowsPiP = false
+        containerView.setAllowsAutomaticPiP(false)
+        pipMediaController.setPlaying(false)
+        let activePiPController = pipWindowController
+        pipWindowController = nil
+        activePiPController?.stateChangeEventHandler = nil
+        if isPiPActive {
+            isStoppingPiPProgrammatically = true
+            activePiPController?.stopPictureInPicture()
+        }
+        isPiPActive = false
+        isStoppingPiPProgrammatically = false
+        #endif
 
         if let player = mediaPlayer {
             player.delegate = nil
@@ -140,10 +232,10 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine, VLCMediaPlayerDelegate {
 
     func selectAudioTrack(id: String) {
         guard let player = mediaPlayer,
-              let trackIndex = Int32(id) else {
+              let targetTrack = player.audioTracks.first(where: { $0.trackId == id }) else {
             return
         }
-        player.currentAudioTrackIndex = trackIndex
+        targetTrack.isSelectedExclusively = true
         refreshAudioTracks(for: player)
     }
 
@@ -154,17 +246,205 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine, VLCMediaPlayerDelegate {
         }
     }
 
-    func togglePictureInPicture() {}
+    func togglePictureInPicture() {
+        #if !os(tvOS)
+        guard !isStopping, allowsPiP, pipWindowController != nil else { return }
+        if isPiPActive {
+            stopPictureInPictureIfActive()
+        } else if !isPausedByUser, mediaPlayer != nil {
+            _ = startPictureInPictureIfPossible()
+        }
+        #endif
+    }
+
+    @discardableResult
+    func startPictureInPictureIfPossible() -> Bool {
+        #if !os(tvOS)
+        guard !isStopping, !isPausedByUser, allowsPiP, mediaPlayer != nil else { return false }
+        if isPiPActive {
+            return true
+        }
+        guard isPiPSupported, let pipWindowController else {
+            return false
+        }
+        AudioSessionConfigurator.activatePlaybackSession()
+        syncPiPPlaybackState(isPlaying: !isPausedByUser && (hasStartedPlaying || mediaPlayer?.isPlaying == true))
+        pipWindowController.startPictureInPicture()
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    func stopPictureInPictureIfActive() {
+        #if !os(tvOS)
+        guard isPiPActive, let pipWindowController else { return }
+        isStoppingPiPProgrammatically = true
+        pipWindowController.stopPictureInPicture()
+        #endif
+    }
+
+    func prepareForSurfaceTransition() {
+        guard !isStopping, !isPausedByUser, mediaPlayer != nil else { return }
+        transitionResumeDeadline = ContinuousClock.now + .seconds(2)
+    }
+
+    func handleRenderSurfaceAttached() {
+        guard !isStopping, let player = mediaPlayer else { return }
+        containerView.setNeedsLayout()
+        containerView.layoutIfNeeded()
+        applyAspectMode()
+
+        guard !isPausedByUser,
+              let deadline = transitionResumeDeadline,
+              ContinuousClock.now <= deadline else {
+            return
+        }
+
+        resumeIfSpuriouslyPaused(player)
+        transitionResumeTask?.cancel()
+        transitionResumeTask = Task { [weak self] in
+            for delay in [Duration.milliseconds(150), Duration.milliseconds(350)] {
+                try? await Task.sleep(for: delay)
+                guard let self, !Task.isCancelled, !self.isStopping, !self.isPausedByUser else { return }
+                guard let currentDeadline = self.transitionResumeDeadline,
+                      ContinuousClock.now <= currentDeadline,
+                      self.mediaPlayer === player else {
+                    return
+                }
+                self.containerView.setNeedsLayout()
+                self.containerView.layoutIfNeeded()
+                self.applyAspectMode()
+                self.resumeIfSpuriouslyPaused(player)
+            }
+        }
+    }
+
+    #if !os(tvOS)
+    private func handlePiPWindowControllerReady(_ controller: any VLCPictureInPictureWindowControlling) {
+        guard !isStopping, mediaPlayer != nil else { return }
+        pipWindowController = controller
+        controller.stateChangeEventHandler = { [weak self] isStarted in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handlePiPStateChanged(isStarted: isStarted)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handlePiPStateChanged(isStarted: isStarted)
+                }
+            }
+        }
+        syncPiPPlaybackState(isPlaying: !isPausedByUser && (hasStartedPlaying || mediaPlayer?.isPlaying == true))
+    }
+
+    private func handlePiPStateChanged(isStarted: Bool) {
+        let wasActive = isPiPActive
+        isPiPActive = isStarted
+        if isStarted {
+            isStoppingPiPProgrammatically = false
+            delegate?.engineDidUpdatePiPActive(true)
+            return
+        }
+
+        let stoppedProgrammatically = isStoppingPiPProgrammatically
+        isStoppingPiPProgrammatically = false
+
+        if wasActive && !isStopping && !stoppedProgrammatically && !isPausedByUser && mediaPlayer != nil {
+            delegate?.engineDidRequestRestoreFromPiP()
+        }
+        delegate?.engineDidUpdatePiPActive(false)
+    }
+
+    private func syncPiPPlaybackState(isPlaying: Bool) {
+        pipMediaController.setPlaying(isPlaying)
+        pipWindowController?.invalidatePlaybackState()
+    }
+    #endif
+
+    private func resumeIfSpuriouslyPaused(_ player: VLCMediaPlayer) {
+        if player.state == .paused || (hasStartedPlaying && !player.isPlaying) {
+            AudioSessionConfigurator.activatePlaybackSession()
+            player.play()
+        }
+    }
+
+    private func handleAudioSessionEvent(_ event: AudioSessionEvent) {
+        switch event {
+        case .interruptionBegan:
+            guard !isStopping, let player = mediaPlayer else { return }
+            shouldResumeAfterAudioInterruption = !isPausedByUser
+            if player.isPlaying {
+                player.pause()
+            }
+        case .interruptionEnded(let shouldResume):
+            let shouldResumePlayback = shouldResume && shouldResumeAfterAudioInterruption
+            shouldResumeAfterAudioInterruption = false
+            guard !isStopping, !isPausedByUser, let player = mediaPlayer else { return }
+            if shouldResumePlayback {
+                AudioSessionConfigurator.activatePlaybackSession()
+                player.play()
+            } else if player.state == .paused {
+                reportState(.paused)
+            }
+        case .oldDeviceUnavailable:
+            guard !isStopping, mediaPlayer != nil else { return }
+            shouldResumeAfterAudioInterruption = false
+            pause()
+            reportState(.paused)
+        case .routeChanged:
+            guard !isStopping, !isPausedByUser, !shouldResumeAfterAudioInterruption,
+                  let player = mediaPlayer else {
+                return
+            }
+            if player.state == .paused || (hasStartedPlaying && !player.isPlaying) {
+                AudioSessionConfigurator.activatePlaybackSession()
+                player.play()
+            }
+        }
+    }
 
     // MARK: - VLCMediaPlayerDelegate
 
-    nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
+    nonisolated func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
         Task { @MainActor [weak self] in
-            self?.handleStateChange()
+            self?.handleStateChange(newState)
+        }
+    }
+
+    nonisolated func mediaPlayerBufferingChanged(_ progress: Float) {
+        Task { @MainActor [weak self] in
+            self?.handleBufferingChanged(progress)
+        }
+    }
+
+    nonisolated func mediaPlayerTrackAdded(_ trackId: String, with trackType: VLCMedia.TrackType) {
+        _ = (trackId, trackType)
+        Task { @MainActor [weak self] in
+            self?.handleTracksChanged()
+        }
+    }
+
+    nonisolated func mediaPlayerTrackUpdated(_ trackId: String, with trackType: VLCMedia.TrackType) {
+        _ = (trackId, trackType)
+        Task { @MainActor [weak self] in
+            self?.handleTracksChanged()
+        }
+    }
+
+    nonisolated func mediaPlayerTrackSelected(
+        _ trackType: VLCMedia.TrackType,
+        selectedId: String,
+        unselectedId: String
+    ) {
+        _ = (trackType, selectedId, unselectedId)
+        Task { @MainActor [weak self] in
+            self?.handleTracksChanged()
         }
     }
 
     nonisolated func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        _ = aNotification
         Task { @MainActor [weak self] in
             self?.handleTimeChanged()
         }
@@ -183,8 +463,15 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine, VLCMediaPlayerDelegate {
     private func markPlayingIfNeeded(for player: VLCMediaPlayer) {
         let wasPlaying = hasStartedPlaying
         hasStartedPlaying = true
+        hasObservedOpening = true
+        hasNotifiedFailureForCurrentLoad = false
         lastTimeAdvancedAt = ContinuousClock.now
         reportState(.playing)
+        #if !os(tvOS)
+        if !wasPlaying || !pipMediaController.isMediaPlaying() {
+            syncPiPPlaybackState(isPlaying: true)
+        }
+        #endif
         if !wasPlaying {
             publishTelemetry(for: player)
             refreshAudioTracks(for: player)
@@ -196,69 +483,88 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine, VLCMediaPlayerDelegate {
         markPlayingIfNeeded(for: player)
     }
 
-    private func handleStateChange() {
+    private func handleBufferingChanged(_ progress: Float) {
         guard !isStopping, let player = mediaPlayer else { return }
+        hasObservedOpening = true
 
-        switch player.state {
-        case .opening:
-            if !hasStartedPlaying {
-                reportState(.connecting)
-            }
-        case .buffering:
-            if hasActiveVideoPlayback(player) {
-                if !hasStartedPlaying {
-                    markPlayingIfNeeded(for: player)
-                } else if let last = lastTimeAdvancedAt, ContinuousClock.now - last > .seconds(3) {
-                    reportState(.buffering)
-                } else {
-                    reportState(.playing)
-                }
-            } else if !hasStartedPlaying {
-                reportState(.buffering)
-            }
-        case .playing:
-            markPlayingIfNeeded(for: player)
-        case .paused:
-            reportState(.paused)
-        case .esAdded:
+        if progress >= 1.0 {
             if hasActiveVideoPlayback(player) {
                 markPlayingIfNeeded(for: player)
             }
-            publishTelemetry(for: player)
-            refreshAudioTracks(for: player)
-        case .error:
-            delegate?.engineDidFail(message: "Stream failed to play.", recoverable: true)
-        case .ended, .stopped:
-            if hasStartedPlaying {
-                delegate?.engineDidFail(message: "Stream disconnected.", recoverable: true)
+        } else if hasActiveVideoPlayback(player) {
+            if !hasStartedPlaying {
+                markPlayingIfNeeded(for: player)
+            } else if let last = lastTimeAdvancedAt, ContinuousClock.now - last > .seconds(3) {
+                reportState(.buffering)
+            } else {
+                reportState(.playing)
             }
+        } else if !hasStartedPlaying {
+            reportState(.buffering)
+        }
+    }
+
+    private func handleTracksChanged() {
+        guard !isStopping, let player = mediaPlayer else { return }
+        if hasActiveVideoPlayback(player) {
+            markPlayingIfNeeded(for: player)
+        }
+        publishTelemetry(for: player)
+        refreshAudioTracks(for: player)
+    }
+
+    private func handleStateChange(_ newState: VLCMediaPlayerState) {
+        guard !isStopping, let player = mediaPlayer else { return }
+
+        switch newState {
+        case .nothingSpecial, .stopping:
+            break
+        case .opening:
+            hasObservedOpening = true
+            if !hasStartedPlaying {
+                reportState(.connecting)
+            }
+        case .playing:
+            hasObservedOpening = true
+            markPlayingIfNeeded(for: player)
+        case .paused:
+            hasObservedOpening = true
+            if !isPausedByUser,
+               let deadline = transitionResumeDeadline,
+               ContinuousClock.now <= deadline {
+                AudioSessionConfigurator.activatePlaybackSession()
+                player.play()
+                return
+            }
+            #if !os(tvOS)
+            syncPiPPlaybackState(isPlaying: false)
+            #endif
+            reportState(.paused)
+        case .error:
+            notifyFailure(message: "Stream failed to play.", recoverable: true)
+        case .stopped:
+            guard !isPausedByUser, (hasObservedOpening || hasStartedPlaying) else { return }
+            let message = hasStartedPlaying ? "Stream disconnected." : "Stream failed to load."
+            notifyFailure(message: message, recoverable: true)
         @unknown default:
             break
         }
+    }
+
+    private func notifyFailure(message: String, recoverable: Bool) {
+        guard !isStopping, !hasNotifiedFailureForCurrentLoad else { return }
+        hasNotifiedFailureForCurrentLoad = true
+        #if !os(tvOS)
+        syncPiPPlaybackState(isPlaying: false)
+        #endif
+        delegate?.engineDidFail(message: message, recoverable: recoverable)
     }
 
     // MARK: - Aspect, Telemetry & Tracks
 
     private func applyAspectMode() {
         guard let player = mediaPlayer else { return }
-        if isAspectFill {
-            let bounds = containerView.bounds
-            if bounds.width > 0, bounds.height > 0 {
-                let ratio = "\(Int(bounds.width.rounded())):\(Int(bounds.height.rounded()))"
-                setCropGeometry(ratio, on: player)
-            } else {
-                setCropGeometry("16:9", on: player)
-            }
-        } else {
-            player.videoCropGeometry = nil
-            player.scaleFactor = 0
-        }
-    }
-
-    private func setCropGeometry(_ geometry: String, on player: VLCMediaPlayer) {
-        guard let cString = strdup(geometry) else { return }
-        defer { free(cString) }
-        player.videoCropGeometry = cString
+        player.videoFitMode = isAspectFill ? .larger : .smaller
     }
 
     private func startTelemetryPolling(for player: VLCMediaPlayer) {
@@ -266,14 +572,19 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine, VLCMediaPlayerDelegate {
         telemetryTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, !self.isStopping, self.mediaPlayer === player else { break }
+                if player.state == .opening {
+                    self.hasObservedOpening = true
+                }
                 if !self.hasStartedPlaying, self.hasActiveVideoPlayback(player) {
                     self.markPlayingIfNeeded(for: player)
                 }
+                if !self.isPausedByUser && (player.state == .error || (player.state == .stopped && (self.hasObservedOpening || self.hasStartedPlaying))) {
+                    let message = self.hasStartedPlaying ? "Stream disconnected." : "Stream failed to load."
+                    self.notifyFailure(message: message, recoverable: true)
+                    break
+                }
                 self.publishTelemetry(for: player)
                 self.refreshAudioTracks(for: player)
-                if self.isAspectFill {
-                    self.applyAspectMode()
-                }
                 let interval: Duration = self.hasStartedPlaying ? .seconds(2) : .milliseconds(300)
                 try? await Task.sleep(for: interval)
             }
@@ -288,44 +599,52 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine, VLCMediaPlayerDelegate {
         var videoCodec: String?
         var bitrateKbps: Int?
 
-        if let tracksInfo = player.media?.tracksInformation as? [[String: Any]] {
-            for track in tracksInfo {
-                let type = track[VLCMediaTracksInformationType] as? String
-                guard type == VLCMediaTracksInformationTypeVideo else { continue }
+        let selectedVideoTrack: VLCMedia.Track? =
+            player.videoTracks.first(where: \.isSelected)
+            ?? player.videoTracks.first
+            ?? player.media?.videoTracks.first
 
-                if width == 0, let w = track[VLCMediaTracksInformationVideoWidth] as? NSNumber {
-                    width = w.intValue
+        if let track = selectedVideoTrack {
+            if let videoInfo = track.video {
+                if width == 0 {
+                    width = Int(videoInfo.width)
                 }
-                if height == 0, let h = track[VLCMediaTracksInformationVideoHeight] as? NSNumber {
-                    height = h.intValue
+                if height == 0 {
+                    height = Int(videoInfo.height)
                 }
-                if let num = track[VLCMediaTracksInformationFrameRate] as? NSNumber,
-                   let den = track[VLCMediaTracksInformationFrameRateDenominator] as? NSNumber,
-                   den.doubleValue > 0 {
-                    fps = num.doubleValue / den.doubleValue
+                if videoInfo.frameRate > 0, videoInfo.frameRateDenominator > 0 {
+                    fps = Double(videoInfo.frameRate) / Double(videoInfo.frameRateDenominator)
                 }
-                if let codecNum = track[VLCMediaTracksInformationCodec] as? NSNumber {
-                    let fourCC = FourCharCode(codecNum.uint32Value)
-                    let vlcCodec = VLCMedia.codecName(forFourCC: codecNum.uint32Value, trackType: VLCMediaTracksInformationTypeVideo)
-                    if !vlcCodec.isEmpty {
-                        videoCodec = normalizedCodecLabel(vlcCodec)
-                    } else {
-                        videoCodec = StreamTelemetry.codecName(from: fourCC)
-                    }
+            }
+
+            let vlcCodec = track.codecName()
+            if !vlcCodec.isEmpty {
+                videoCodec = normalizedCodecLabel(vlcCodec)
+            } else {
+                let rawFourCC = track.fourcc != 0 ? track.fourcc : track.codec
+                if rawFourCC != 0 {
+                    videoCodec = StreamTelemetry.codecName(from: FourCharCode(rawFourCC))
                 }
-                if let bitrate = track[VLCMediaTracksInformationBitrate] as? NSNumber, bitrate.intValue > 0 {
-                    bitrateKbps = bitrate.intValue / 1000
-                }
-                break
+            }
+
+            if track.bitrate > 0 {
+                bitrateKbps = Int(track.bitrate / 1000)
             }
         }
+
+        let selectedAudioTrack: VLCMedia.Track? =
+            player.audioTracks.first(where: \.isSelected)
+            ?? player.audioTracks.first
+            ?? player.media?.audioTracks.first
+        let rawAudioCodec = selectedAudioTrack?.codecName()
+        let audioCodec = (rawAudioCodec?.isEmpty == false) ? rawAudioCodec : nil
 
         let telemetry = StreamTelemetry(
             width: width,
             height: height,
             fps: fps,
             videoCodec: videoCodec,
-            audioCodec: nil,
+            audioCodec: audioCodec,
             videoBitrateKbps: bitrateKbps,
             engineName: engineType.shortName
         )
@@ -350,29 +669,18 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine, VLCMediaPlayerDelegate {
     }
 
     private func refreshAudioTracks(for player: VLCMediaPlayer) {
-        guard let indexes = player.audioTrackIndexes as? [NSNumber],
-              let names = player.audioTrackNames as? [String],
-              indexes.count == names.count else {
-            delegate?.engineDidUpdateAudioTracks([])
-            return
-        }
-
-        let currentIndex = player.currentAudioTrackIndex
-        var options: [AudioTrackOption] = []
-
-        for (indexNum, name) in zip(indexes, names) {
-            let trackID = indexNum.int32Value
-            guard trackID >= 0 else { continue }
-            options.append(
-                AudioTrackOption(
-                    id: String(trackID),
-                    displayName: name,
-                    languageCode: nil,
-                    isSelected: trackID == currentIndex
-                )
+        let options = player.audioTracks.map { track in
+            let trimmedName = track.trackName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = trimmedName.isEmpty
+                ? (track.language ?? "Track \(track.trackId)")
+                : trimmedName
+            return AudioTrackOption(
+                id: track.trackId,
+                displayName: displayName,
+                languageCode: track.language,
+                isSelected: track.isSelected
             )
         }
-
         delegate?.engineDidUpdateAudioTracks(options)
     }
 }

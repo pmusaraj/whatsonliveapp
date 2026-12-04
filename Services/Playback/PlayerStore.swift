@@ -20,7 +20,12 @@ final class PlayerStore: PlaybackEngineDelegate {
     }
     var isDeinterlaceEnabled = true
     var isPiPActive = false
+    private(set) var isStartingPiP = false
     var isFullscreen = false
+    private(set) var isTransitioningFullscreen = false
+    private(set) var isExitingFullscreen = false
+    var restoreDestination: PlaybackRestoreDestination?
+    private(set) var pendingPiPRestore: PlaybackRestoreDestination?
     var errorMessage: String?
     let healthTracker = StreamHealthTracker()
 
@@ -40,13 +45,22 @@ final class PlayerStore: PlaybackEngineDelegate {
     private let engineFactory: @MainActor (PlaybackEngineType) -> any PlaybackEngine
     private let sameServerTeardownDelay: Duration
     private let reconnectDelays: [Duration]
+    private let connectTimeout: Duration
+    private let pipStartupTimeout: Duration
+    private let failureClassifier: @Sendable (PlaybackRequest, String, String, String) async -> StreamFailureDiagnosis
 
     private var activeServer: ServerSummary?
     private var requestedEngineType: PlaybackEngineType = .vlc
     private var requestedAutoDeinterlace = true
     private var requestedAllowsPiP = true
     private var hasFallenBackToVLCForCurrentChannel = false
+    private var hasDiagnosedCurrentChannelFailure = false
+    private var isDiagnosingFailure = false
     private var visibleVideoSurfaceCount = 0
+    private var isRestoringFromPiP = false
+    private var shouldRestoreWhenPiPStarts = false
+    @ObservationIgnored
+    private weak var pipAnchorHost: VideoRenderHostView?
 
     private var currentRequest: PlaybackRequest?
     private var currentServerID: UUID?
@@ -54,16 +68,26 @@ final class PlayerStore: PlaybackEngineDelegate {
     private var reconnectAttempt = 0
     private var zapTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var connectTimeoutTask: Task<Void, Never>?
+    private var failureDiagnosisTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var pipStartupTask: Task<Void, Never>?
 
     init(
         initialEngineType: PlaybackEngineType = .vlc,
         sameServerTeardownDelay: Duration = .milliseconds(150),
         reconnectDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)],
+        connectTimeout: Duration = .seconds(10),
+        pipStartupTimeout: Duration = .seconds(2.5),
+        failureClassifier: @escaping @Sendable (PlaybackRequest, String, String, String) async -> StreamFailureDiagnosis = StreamFailureClassifier.diagnose,
         engineFactory: @escaping @MainActor (PlaybackEngineType) -> any PlaybackEngine = PlayerStore.defaultEngineFactory
     ) {
         self.engineFactory = engineFactory
         self.sameServerTeardownDelay = sameServerTeardownDelay
         self.reconnectDelays = reconnectDelays
+        self.connectTimeout = connectTimeout
+        self.pipStartupTimeout = pipStartupTimeout
+        self.failureClassifier = failureClassifier
         let engine = engineFactory(initialEngineType)
         self.activeEngine = engine
         engine.delegate = self
@@ -86,12 +110,104 @@ final class PlayerStore: PlaybackEngineDelegate {
         visibleVideoSurfaceCount = max(0, visibleVideoSurfaceCount - 1)
     }
 
+    func registerPiPAnchorHost(_ host: VideoRenderHostView) {
+        pipAnchorHost = host
+        if (isPiPActive || isStartingPiP) && visibleVideoSurfaceCount == 0 && currentRequest != nil {
+            attachRenderViewToPiPAnchor()
+        }
+    }
+
+    func unregisterPiPAnchorHost(_ host: VideoRenderHostView) {
+        if pipAnchorHost === host {
+            pipAnchorHost = nil
+        }
+    }
+
+    func attachRenderViewToPiPAnchor() {
+        #if !os(tvOS)
+        guard let pipAnchorHost,
+              pipAnchorHost.window != nil,
+              activeEngine.renderView.superview !== pipAnchorHost else {
+            return
+        }
+        activeEngine.prepareForSurfaceTransition()
+        pipAnchorHost.attach(activeEngine.renderView)
+        #endif
+    }
+
+    func rescueRenderViewToPiPAnchorIfNeeded(from departingHost: VideoRenderHostView) {
+        #if !os(tvOS)
+        guard currentRequest != nil,
+              activeChannel != nil,
+              !isFullscreen,
+              !isTransitioningFullscreen,
+              activeEngine.renderView.superview === departingHost,
+              isPiPActive || isStartingPiP || (requestedAllowsPiP && playbackState.isActiveSession && playbackState != .paused) else {
+            return
+        }
+        attachRenderViewToPiPAnchor()
+        #endif
+    }
+
+    #if !os(tvOS)
+    private func clearPiPAnchorIfNeeded() {
+        guard let pipAnchorHost else { return }
+        if activeEngine.renderView.superview === pipAnchorHost {
+            activeEngine.renderView.removeFromSuperview()
+        }
+        pipAnchorHost.targetRenderView = nil
+    }
+    #endif
+
+    func hasActiveSession(forChannelID channelID: String) -> Bool {
+        activeChannel?.channel.id == channelID && playbackState != .idle
+    }
+
+    func beginFullscreenEnter() {
+        activeEngine.prepareForSurfaceTransition()
+        isExitingFullscreen = false
+        isTransitioningFullscreen = true
+        isFullscreen = true
+    }
+
+    func completeFullscreenEnter() {
+        guard !isExitingFullscreen else { return }
+        isTransitioningFullscreen = false
+    }
+
+    func beginFullscreenExit() {
+        activeEngine.prepareForSurfaceTransition()
+        isExitingFullscreen = true
+        isTransitioningFullscreen = true
+    }
+
+    func completeFullscreenExit() {
+        let wasFullscreenOrTransitioning = isFullscreen || isTransitioningFullscreen || isExitingFullscreen
+        isFullscreen = false
+        isExitingFullscreen = false
+        isTransitioningFullscreen = false
+        if wasFullscreenOrTransitioning && currentRequest != nil {
+            activeEngine.prepareForSurfaceTransition()
+        }
+    }
+
+    func handleRenderSurfaceAttached() {
+        activeEngine.handleRenderSurfaceAttached()
+    }
+
+    func consumePendingPiPRestore() -> PlaybackRestoreDestination? {
+        let destination = pendingPiPRestore
+        pendingPiPRestore = nil
+        return destination
+    }
+
     func zap(
         to channel: MatchedChannel,
         server: ServerSummary,
         engineType: PlaybackEngineType,
         autoDeinterlace: Bool,
-        allowsPiP: Bool
+        allowsPiP: Bool,
+        restoreDestination: PlaybackRestoreDestination? = nil
     ) {
         let initialURL = server.resolvedStreamURL(for: channel.channel, engineType: engineType)
         var effectiveEngine: PlaybackEngineType =
@@ -112,7 +228,7 @@ final class PlayerStore: PlaybackEngineDelegate {
             url: url,
             userAgent: server.resolvedUserAgent(for: channel.channel),
             autoDeinterlace: autoDeinterlace,
-            allowsPiP: effectiveEngine == .avPlayer && allowsPiP,
+            allowsPiP: allowsPiP,
             serverID: server.id,
             channelID: channel.channel.id
         )
@@ -122,10 +238,23 @@ final class PlayerStore: PlaybackEngineDelegate {
         reconnectAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
+        connectTimeoutTask?.cancel()
+        connectTimeoutTask = nil
+        failureDiagnosisTask?.cancel()
+        failureDiagnosisTask = nil
+        pipStartupTask?.cancel()
+        pipStartupTask = nil
+        isStartingPiP = false
+        shouldRestoreWhenPiPStarts = false
+        hasDiagnosedCurrentChannelFailure = false
+        isDiagnosingFailure = false
         zapTask?.cancel()
 
         activeChannel = channel
         activeServer = server
+        if let restoreDestination {
+            self.restoreDestination = restoreDestination
+        }
         requestedEngineType = engineType
         requestedAutoDeinterlace = autoDeinterlace
         requestedAllowsPiP = allowsPiP
@@ -146,6 +275,9 @@ final class PlayerStore: PlaybackEngineDelegate {
             let hadPreviousRequest = self.currentRequest != nil
             self.currentRequest = nil
 
+            #if !os(tvOS)
+            self.clearPiPAnchorIfNeeded()
+            #endif
             await self.activeEngine.stopAndTeardown()
             guard !Task.isCancelled, self.zapGeneration == generation else { return }
 
@@ -166,6 +298,8 @@ final class PlayerStore: PlaybackEngineDelegate {
             self.currentRequest = request
             self.currentServerID = server.id
             await self.activeEngine.load(request)
+            guard !Task.isCancelled, self.zapGeneration == generation else { return }
+            self.scheduleConnectTimeout(for: request, generation: generation)
         }
     }
 
@@ -214,11 +348,19 @@ final class PlayerStore: PlaybackEngineDelegate {
         reconnectAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
+        connectTimeoutTask?.cancel()
+        connectTimeoutTask = nil
+        failureDiagnosisTask?.cancel()
+        failureDiagnosisTask = nil
+        pipStartupTask?.cancel()
+        pipStartupTask = nil
         zapTask?.cancel()
 
         activeChannel = nil
         activeServer = nil
         hasFallenBackToVLCForCurrentChannel = false
+        hasDiagnosedCurrentChannelFailure = false
+        isDiagnosingFailure = false
         currentRequest = nil
         currentServerID = nil
         telemetry = nil
@@ -226,7 +368,17 @@ final class PlayerStore: PlaybackEngineDelegate {
         errorMessage = nil
         playbackState = .idle
         isFullscreen = false
+        isTransitioningFullscreen = false
+        isExitingFullscreen = false
         isPiPActive = false
+        isStartingPiP = false
+        isRestoringFromPiP = false
+        shouldRestoreWhenPiPStarts = false
+        restoreDestination = nil
+        pendingPiPRestore = nil
+        #if !os(tvOS)
+        clearPiPAnchorIfNeeded()
+        #endif
 
         let previousTask = zapTask
         zapTask = Task { @MainActor [weak self] in
@@ -268,13 +420,101 @@ final class PlayerStore: PlaybackEngineDelegate {
         activeEngine.togglePictureInPicture()
     }
 
+    func handleAppDidEnterBackground() {
+        #if !os(tvOS)
+        guard currentRequest != nil,
+              activeChannel != nil,
+              requestedAllowsPiP,
+              playbackState.isActiveSession,
+              playbackState != .paused,
+              !isPiPActive else {
+            return
+        }
+        _ = activeEngine.startPictureInPictureIfPossible()
+        #endif
+    }
+
+    @discardableResult
+    func transitionToPiPOnScreenExit() -> Bool {
+        #if !os(tvOS)
+        guard currentRequest != nil, activeChannel != nil else {
+            return false
+        }
+        if isPiPActive || isStartingPiP {
+            attachRenderViewToPiPAnchor()
+            return true
+        }
+        if requestedAllowsPiP,
+           playbackState.isActiveSession,
+           playbackState != .paused {
+            attachRenderViewToPiPAnchor()
+            if activeEngine.startPictureInPictureIfPossible() {
+                isStartingPiP = true
+                shouldRestoreWhenPiPStarts = false
+                let generation = zapGeneration
+                let timeout = pipStartupTimeout
+                pipStartupTask?.cancel()
+                pipStartupTask = Task { @MainActor [weak self] in
+                    if timeout > .zero {
+                        try? await Task.sleep(for: timeout)
+                    }
+                    guard let self, !Task.isCancelled, self.zapGeneration == generation else { return }
+                    self.pipStartupTask = nil
+                    guard self.isStartingPiP else { return }
+                    self.isStartingPiP = false
+                    self.shouldRestoreWhenPiPStarts = false
+                    if !self.isPiPActive && self.visibleVideoSurfaceCount == 0 && !self.isFullscreen && !self.isTransitioningFullscreen {
+                        self.stop()
+                    }
+                }
+                return true
+            }
+        }
+        stop()
+        return false
+        #else
+        stop()
+        return false
+        #endif
+    }
+
+    func restoreFromPiPToInline() {
+        #if !os(tvOS)
+        guard currentRequest != nil, activeChannel != nil else { return }
+        if isPiPActive {
+            pipStartupTask?.cancel()
+            pipStartupTask = nil
+            isStartingPiP = false
+            shouldRestoreWhenPiPStarts = false
+            isRestoringFromPiP = true
+            activeEngine.prepareForSurfaceTransition()
+            activeEngine.stopPictureInPictureIfActive()
+        } else if isStartingPiP {
+            shouldRestoreWhenPiPStarts = true
+        }
+        #endif
+    }
+
     // MARK: - PlaybackEngineDelegate
 
     func engineDidUpdateState(_ state: PlaybackState) {
-        guard currentRequest != nil, playbackState != state else { return }
+        guard currentRequest != nil else { return }
+        if case .failed = playbackState { return }
+        if reconnectAttempt > 0 && (state == .connecting || state == .buffering) {
+            return
+        }
+        guard playbackState != state else { return }
         playbackState = state
+        if state == .playing || state == .paused {
+            connectTimeoutTask?.cancel()
+            connectTimeoutTask = nil
+            failureDiagnosisTask?.cancel()
+            failureDiagnosisTask = nil
+            isDiagnosingFailure = false
+        }
         if state == .playing {
             reconnectAttempt = 0
+            hasDiagnosedCurrentChannelFailure = false
             errorMessage = nil
             if let channelID = activeChannel?.channel.id {
                 healthTracker.recordSuccess(channelID: channelID)
@@ -293,68 +533,181 @@ final class PlayerStore: PlaybackEngineDelegate {
     }
 
     func engineDidUpdatePiPActive(_ isActive: Bool) {
+        pipStartupTask?.cancel()
+        pipStartupTask = nil
+        isStartingPiP = false
         let wasPiPActive = isPiPActive
         isPiPActive = isActive
-        if wasPiPActive && !isActive && currentRequest != nil && visibleVideoSurfaceCount == 0 && activeChannel != nil {
-            stop()
+        if isActive {
+            isRestoringFromPiP = false
+            if shouldRestoreWhenPiPStarts {
+                shouldRestoreWhenPiPStarts = false
+                restoreFromPiPToInline()
+            }
+            return
+        }
+        shouldRestoreWhenPiPStarts = false
+        if wasPiPActive && !isActive && currentRequest != nil && activeChannel != nil {
+            if isRestoringFromPiP {
+                isRestoringFromPiP = false
+                activeEngine.handleRenderSurfaceAttached()
+                return
+            }
+            if visibleVideoSurfaceCount == 0 && !isFullscreen && !isTransitioningFullscreen {
+                stop()
+            }
+        }
+    }
+
+    func engineDidRequestRestoreFromPiP() {
+        guard currentRequest != nil, activeChannel != nil else { return }
+        isRestoringFromPiP = true
+        activeEngine.prepareForSurfaceTransition()
+        if visibleVideoSurfaceCount == 0, let destination = restoreDestination {
+            pendingPiPRestore = destination
         }
     }
 
     func engineDidFail(message: String, recoverable: Bool) {
         guard let request = currentRequest else { return }
+        if case .failed = playbackState { return }
+        guard !isDiagnosingFailure else { return }
 
-        if activeEngine.engineType == .avPlayer,
-           !hasFallenBackToVLCForCurrentChannel,
-           let channel = activeChannel,
-           let server = activeServer,
-           let vlcURL = server.resolvedStreamURL(for: channel.channel, engineType: .vlc) {
-            hasFallenBackToVLCForCurrentChannel = true
-            reconnectAttempt = 0
-            reconnectTask?.cancel()
-            reconnectTask = nil
-            zapGeneration += 1
-            let generation = zapGeneration
-            let fallbackRequest = PlaybackRequest(
-                url: vlcURL,
-                userAgent: server.resolvedUserAgent(for: channel.channel),
-                autoDeinterlace: requestedAutoDeinterlace,
-                allowsPiP: false,
-                serverID: server.id,
-                channelID: channel.channel.id
-            )
+        connectTimeoutTask?.cancel()
+        connectTimeoutTask = nil
 
-            telemetry = nil
-            audioTracks = []
-            errorMessage = nil
-            playbackState = .connecting
+        let generation = zapGeneration
+        let categoryName = activeChannel?.channel.categoryName ?? ""
+        let channelName = activeChannel?.channel.name ?? ""
 
-            let previousTask = zapTask
-            zapTask = Task { @MainActor [weak self] in
-                _ = await previousTask?.result
-                guard let self, !Task.isCancelled, self.zapGeneration == generation else { return }
+        if !recoverable {
+            if fallbackToVLCIfPossible(for: request, requireAlternateURL: true) {
+                return
+            }
+            let kind: PlaybackFailureKind = (
+                StreamFailureClassifier.isGeoBlockedErrorText(message)
+                    || StreamFailureClassifier.isGeoBlockedHint(categoryName: categoryName, channelName: channelName)
+            ) ? .geoBlocked : .unavailable
+            failPlayback(for: request, message: message, kind: kind, generation: generation)
+            return
+        }
 
-                self.activeEngine.delegate = nil
-                await self.activeEngine.stopAndTeardown()
-                guard !Task.isCancelled, self.zapGeneration == generation else { return }
+        if !hasDiagnosedCurrentChannelFailure {
+            hasDiagnosedCurrentChannelFailure = true
+            isDiagnosingFailure = true
+            failureDiagnosisTask?.cancel()
+            failureDiagnosisTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let diagnosis = await self.failureClassifier(request, message, categoryName, channelName)
+                guard !Task.isCancelled,
+                      self.zapGeneration == generation,
+                      self.currentRequest?.url == request.url else {
+                    return
+                }
+                self.isDiagnosingFailure = false
+                self.failureDiagnosisTask = nil
 
-                let vlcEngine = self.engineFactory(.vlc)
-                vlcEngine.delegate = self
-                vlcEngine.isMuted = self.isMuted
-                vlcEngine.isAspectFill = self.isAspectFill
-                self.activeEngine = vlcEngine
-                self.currentRequest = fallbackRequest
-                self.currentServerID = server.id
-                await vlcEngine.load(fallbackRequest)
+                if !diagnosis.isRecoverable {
+                    if self.fallbackToVLCIfPossible(for: request, requireAlternateURL: true) {
+                        return
+                    }
+                    self.failPlayback(for: request, message: diagnosis.message, kind: diagnosis.kind, generation: generation)
+                } else {
+                    self.continueRecoverableFailure(for: request, message: diagnosis.message, generation: generation)
+                }
             }
             return
         }
 
-        let generation = zapGeneration
+        continueRecoverableFailure(for: request, message: message, generation: generation)
+    }
 
-        guard recoverable, reconnectAttempt < reconnectDelays.count else {
-            healthTracker.recordFailure(channelID: request.channelID, reason: message)
-            errorMessage = message
-            playbackState = .failed(message)
+    private func fallbackToVLCIfPossible(
+        for request: PlaybackRequest,
+        requireAlternateURL: Bool
+    ) -> Bool {
+        guard activeEngine.engineType == .avPlayer,
+              !hasFallenBackToVLCForCurrentChannel,
+              let channel = activeChannel,
+              let server = activeServer,
+              let vlcURL = server.resolvedStreamURL(for: channel.channel, engineType: .vlc) else {
+            return false
+        }
+        if requireAlternateURL, vlcURL == request.url {
+            return false
+        }
+
+        hasFallenBackToVLCForCurrentChannel = true
+        if vlcURL != request.url {
+            hasDiagnosedCurrentChannelFailure = false
+        }
+        reconnectAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        zapGeneration += 1
+        let fallbackGeneration = zapGeneration
+        let fallbackRequest = PlaybackRequest(
+            url: vlcURL,
+            userAgent: server.resolvedUserAgent(for: channel.channel),
+            autoDeinterlace: requestedAutoDeinterlace,
+            allowsPiP: requestedAllowsPiP,
+            serverID: server.id,
+            channelID: channel.channel.id
+        )
+
+        telemetry = nil
+        audioTracks = []
+        errorMessage = nil
+        playbackState = .connecting
+
+        let previousTask = zapTask
+        zapTask = Task { @MainActor [weak self] in
+            _ = await previousTask?.result
+            guard let self, !Task.isCancelled, self.zapGeneration == fallbackGeneration else { return }
+
+            self.activeEngine.delegate = nil
+            await self.activeEngine.stopAndTeardown()
+            guard !Task.isCancelled, self.zapGeneration == fallbackGeneration else { return }
+
+            let vlcEngine = self.engineFactory(.vlc)
+            vlcEngine.delegate = self
+            vlcEngine.isMuted = self.isMuted
+            vlcEngine.isAspectFill = self.isAspectFill
+            self.activeEngine = vlcEngine
+            self.currentRequest = fallbackRequest
+            self.currentServerID = server.id
+            await vlcEngine.load(fallbackRequest)
+            guard !Task.isCancelled, self.zapGeneration == fallbackGeneration else { return }
+            self.scheduleConnectTimeout(for: fallbackRequest, generation: fallbackGeneration)
+        }
+        return true
+    }
+
+    private func continueRecoverableFailure(
+        for request: PlaybackRequest,
+        message: String,
+        generation: Int
+    ) {
+        if fallbackToVLCIfPossible(for: request, requireAlternateURL: false) {
+            return
+        }
+
+        guard reconnectAttempt < reconnectDelays.count else {
+            let categoryName = activeChannel?.channel.categoryName ?? ""
+            let channelName = activeChannel?.channel.name ?? ""
+            let kind: PlaybackFailureKind
+            let finalMessage: String
+            if StreamFailureClassifier.isGeoBlockedHint(categoryName: categoryName, channelName: channelName) {
+                kind = .geoBlocked
+                finalMessage = "This channel appears to be geo-blocked in your region."
+            } else if message == "Connection timed out." {
+                kind = .timedOut
+                finalMessage = message
+            } else {
+                kind = .general
+                finalMessage = message
+            }
+            failPlayback(for: request, message: finalMessage, kind: kind, generation: generation)
             return
         }
 
@@ -373,6 +726,61 @@ final class PlayerStore: PlaybackEngineDelegate {
             await self.activeEngine.stopAndTeardown()
             guard !Task.isCancelled, self.zapGeneration == generation else { return }
             await self.activeEngine.load(activeRequest)
+            guard !Task.isCancelled, self.zapGeneration == generation else { return }
+            self.scheduleConnectTimeout(for: activeRequest, generation: generation)
+        }
+    }
+
+    private func scheduleConnectTimeout(for request: PlaybackRequest, generation: Int) {
+        connectTimeoutTask?.cancel()
+        connectTimeoutTask = nil
+
+        let timeout = connectTimeout
+        guard timeout > .zero, playbackState.isBusy, !isDiagnosingFailure else { return }
+
+        connectTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard let self,
+                  !Task.isCancelled,
+                  self.zapGeneration == generation,
+                  self.currentRequest?.url == request.url,
+                  self.playbackState.isBusy else {
+                return
+            }
+            self.connectTimeoutTask = nil
+            await self.activeEngine.stopAndTeardown()
+            guard !Task.isCancelled,
+                  self.zapGeneration == generation,
+                  self.currentRequest?.url == request.url else {
+                return
+            }
+            self.engineDidFail(message: "Connection timed out.", recoverable: true)
+        }
+    }
+
+    private func failPlayback(
+        for request: PlaybackRequest,
+        message: String,
+        kind: PlaybackFailureKind,
+        generation: Int
+    ) {
+        connectTimeoutTask?.cancel()
+        connectTimeoutTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        failureDiagnosisTask?.cancel()
+        failureDiagnosisTask = nil
+        isDiagnosingFailure = false
+
+        healthTracker.recordFailure(channelID: request.channelID, reason: message)
+        errorMessage = message
+        playbackState = .failed(message, kind: kind)
+
+        let previousTask = zapTask
+        zapTask = Task { @MainActor [weak self] in
+            _ = await previousTask?.result
+            guard let self, self.zapGeneration == generation else { return }
+            await self.activeEngine.stopAndTeardown()
         }
     }
 }

@@ -4,7 +4,7 @@ import SwiftUI
 struct RootView: View {
     private static let normalizerVersionKey = "whatsonlive.normalizerVersion"
     private static let currentNormalizerVersion = 2
-    private static let epgAutoSyncInterval: TimeInterval = 6 * 3600
+    private static let autoRefreshPolicy = AutoRefreshPolicy()
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -14,17 +14,36 @@ struct RootView: View {
     @Environment(ServerStore.self) private var serverStore
     @Environment(CloudSyncStore.self) private var cloudSyncStore
     @Environment(SportsGridStore.self) private var sportsGridStore
+    @Environment(PlayerStore.self) private var playerStore
 
     @Query(sort: \XtreamServer.createdAt) private var servers: [XtreamServer]
 
     @State private var hasCompletedInitialLoad = false
+    @State private var hasDeferredStaleRefresh = false
+    @State private var foregroundRefreshTask: Task<Void, Never>?
+
+    private var isPlaybackActiveForAutoRefresh: Bool {
+        playerStore.playbackState.isActiveSession || playerStore.isPiPActive || playerStore.isFullscreen
+    }
     #if !os(tvOS)
     @State private var navigationPath = NavigationPath()
     @State private var scrolledTab: AppTab? = .live
     @State private var scrollProgress: Double = 0
+    @State private var lastPagerWidth: CGFloat = 0
+    @State private var suppressScrollTabSyncUntil: ContinuousClock.Instant?
 
     private var isRegularWidth: Bool {
         horizontalSizeClass == .regular
+    }
+
+    private var shouldIgnorePagerScrollSync: Bool {
+        if !navigationPath.isEmpty || playerStore.isFullscreen || playerStore.isTransitioningFullscreen {
+            return true
+        }
+        if let suppressScrollTabSyncUntil, ContinuousClock.now < suppressScrollTabSyncUntil {
+            return true
+        }
+        return false
     }
 
     private var serversByID: [UUID: XtreamServer] {
@@ -55,7 +74,9 @@ struct RootView: View {
                     channels: inputs.channels,
                     serversByID: inputs.serversByID,
                     preferredRegions: appStore.preferredRegions,
-                    epgProgramsByKey: epgByKey
+                    epgProgramsByKey: epgByKey,
+                    prioritizeLiveEvents: true,
+                    homeFilter: appStore.selectedHomeFilter
                 )
                 hasCompletedInitialLoad = true
 
@@ -64,17 +85,23 @@ struct RootView: View {
                     appStore: appStore,
                     serverStore: serverStore
                 )
-                await refreshStaleEPGIfNeeded()
+                await refreshStaleServerDataIfAllowed()
             }
             .onChange(of: scenePhase) {
-                guard scenePhase == .active, hasCompletedInitialLoad else { return }
-                Task {
-                    await cloudSyncStore.syncIfStale(
-                        modelContext: modelContext,
-                        appStore: appStore,
-                        serverStore: serverStore
-                    )
+                #if !os(tvOS)
+                if scenePhase == .background {
+                    playerStore.handleAppDidEnterBackground()
+                    return
                 }
+                #endif
+                guard scenePhase == .active, hasCompletedInitialLoad else { return }
+                scheduleForegroundRefresh()
+            }
+            .onChange(of: isPlaybackActiveForAutoRefresh) { _, isActive in
+                guard !isActive, hasDeferredStaleRefresh, scenePhase == .active, hasCompletedInitialLoad else {
+                    return
+                }
+                scheduleForegroundRefresh()
             }
             .task(id: rematchKey) {
                 guard hasCompletedInitialLoad else { return }
@@ -129,7 +156,16 @@ struct RootView: View {
         }
         .tint(Theme.accentBlue)
         #else
-        NavigationStack(path: $navigationPath) {
+        ZStack {
+            PiPAnchorContainerView(playerStore: playerStore)
+                .frame(width: 320, height: 180)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
+            Theme.canvasBackground
+                .ignoresSafeArea()
+
+            NavigationStack(path: $navigationPath) {
             VStack(spacing: 0) {
                 if isRegularWidth {
                     FloatingLiquidGlassTabBar(
@@ -144,7 +180,9 @@ struct RootView: View {
                 GeometryReader { outerProxy in
                     let bottomClearance: CGFloat = isRegularWidth
                         ? 0
-                        : (outerProxy.safeAreaInsets.bottom + FloatingLiquidGlassTabBar.compactBarHeight + 12)
+                        : FloatingLiquidGlassTabBar.compactBottomClearance(
+                            safeAreaBottom: outerProxy.safeAreaInsets.bottom
+                        )
 
                     ZStack(alignment: .bottom) {
                         GeometryReader { pagerProxy in
@@ -155,30 +193,26 @@ struct RootView: View {
                                 HStack(spacing: 0) {
                                     SportsGridView()
                                         .frame(width: pageWidth, height: pageHeight)
-                                        .safeAreaPadding(.bottom, bottomClearance)
                                         .id(AppTab.live)
 
                                     ScheduleView()
                                         .frame(width: pageWidth, height: pageHeight)
-                                        .safeAreaPadding(.bottom, bottomClearance)
                                         .id(AppTab.schedule)
 
-                                    FavoritesGuideView(onOpenChannel: openChannel)
+                                    FavoritesGuideView()
                                         .frame(width: pageWidth, height: pageHeight)
-                                        .safeAreaPadding(.bottom, bottomClearance)
                                         .id(AppTab.favorites)
 
                                     ChannelsBrowserView()
                                         .frame(width: pageWidth, height: pageHeight)
-                                        .safeAreaPadding(.bottom, bottomClearance)
                                         .id(AppTab.channels)
 
                                     SettingsView()
                                         .frame(width: pageWidth, height: pageHeight)
-                                        .safeAreaPadding(.bottom, bottomClearance)
                                         .id(AppTab.settings)
                                 }
                                 .scrollTargetLayout()
+                                .environment(\.tabBarBottomClearance, bottomClearance)
                             }
                             .scrollTargetBehavior(.paging)
                             .scrollIndicators(.hidden)
@@ -186,7 +220,22 @@ struct RootView: View {
                             .onScrollGeometryChange(for: Double.self) { geo in
                                 geo.containerSize.width > 0 ? geo.contentOffset.x / geo.containerSize.width : 0
                             } action: { _, newValue in
+                                guard !shouldIgnorePagerScrollSync else { return }
                                 scrollProgress = newValue
+                            }
+                            .onAppear {
+                                if pageWidth > 0 {
+                                    lastPagerWidth = pageWidth
+                                }
+                            }
+                            .onChange(of: pageWidth) { _, newWidth in
+                                guard newWidth > 0 else { return }
+                                if lastPagerWidth > 0 && abs(newWidth - lastPagerWidth) > 0.5 {
+                                    suppressScrollTabSyncUntil = ContinuousClock.now + .milliseconds(400)
+                                    scrolledTab = appStore.selectedTab
+                                    scrollProgress = Double(appStore.selectedTab.pageIndex ?? 0)
+                                }
+                                lastPagerWidth = newWidth
                             }
                         }
                         .ignoresSafeArea(edges: isRegularWidth ? [] : .bottom)
@@ -212,6 +261,12 @@ struct RootView: View {
                 scrollProgress = Double(appStore.selectedTab.pageIndex ?? 0)
             }
             .onChange(of: scrolledTab) {
+                if shouldIgnorePagerScrollSync {
+                    if scrolledTab != appStore.selectedTab {
+                        scrolledTab = appStore.selectedTab
+                    }
+                    return
+                }
                 if let newTab = scrolledTab, appStore.selectedTab != newTab {
                     appStore.selectedTab = newTab
                 }
@@ -223,6 +278,9 @@ struct RootView: View {
                 if scrolledTab != appStore.selectedTab {
                     animateScrolledTab(to: appStore.selectedTab)
                 }
+            }
+            .onChange(of: playerStore.pendingPiPRestore) {
+                handlePendingPiPRestore()
             }
             .navigationDestination(for: SportsEvent.self) { event in
                 WatchEventView(initialEvent: event)
@@ -258,6 +316,7 @@ struct RootView: View {
             }
         }
         .tint(Theme.accentBlue)
+        }
         #endif
     }
 
@@ -279,8 +338,24 @@ struct RootView: View {
         }
     }
 
-    private func openChannel(_ channelID: String) {
-        navigationPath.append(WatchChannelRoute(channelID: channelID))
+    private func handlePendingPiPRestore() {
+        guard let destination = playerStore.consumePendingPiPRestore() else { return }
+        switch destination {
+        case .event(let event):
+            var path = NavigationPath()
+            path.append(event)
+            navigationPath = path
+        case .channel(let channelID):
+            var path = NavigationPath()
+            path.append(WatchChannelRoute(channelID: channelID))
+            navigationPath = path
+        case .channels:
+            navigationPath = NavigationPath()
+            selectTab(.channels)
+        case .favorites:
+            navigationPath = NavigationPath()
+            selectTab(.favorites)
+        }
     }
 
     private func fetchChannel(id channelID: String) -> LiveChannel? {
@@ -308,13 +383,43 @@ struct RootView: View {
         )
     }
 
-    private func refreshStaleEPGIfNeeded() async {
-        let now = Date.now
-        for server in servers {
-            guard server.lastSyncedAt != nil else { continue }
-            let isStale = server.lastEPGSyncedAt.map { now.timeIntervalSince($0) > Self.epgAutoSyncInterval } ?? true
-            guard isStale else { continue }
-            _ = try? await serverStore.syncEPG(for: server, modelContext: modelContext)
+    private func scheduleForegroundRefresh() {
+        guard foregroundRefreshTask == nil else { return }
+        foregroundRefreshTask = Task {
+            defer { foregroundRefreshTask = nil }
+            await handleForegroundResume()
         }
+    }
+
+    private func handleForegroundResume() async {
+        await cloudSyncStore.syncIfStale(
+            modelContext: modelContext,
+            appStore: appStore,
+            serverStore: serverStore
+        )
+
+        let inputs = serverStore.matchingInputs(modelContext: modelContext)
+        let epgByKey = serverStore.epgProgramsByKey(modelContext: modelContext)
+        await sportsGridStore.refreshFeedIfStale(
+            policy: Self.autoRefreshPolicy,
+            channels: inputs.channels,
+            serversByID: inputs.serversByID,
+            preferredRegions: appStore.preferredRegions,
+            epgProgramsByKey: epgByKey
+        )
+
+        await refreshStaleServerDataIfAllowed()
+    }
+
+    private func refreshStaleServerDataIfAllowed() async {
+        guard !isPlaybackActiveForAutoRefresh else {
+            hasDeferredStaleRefresh = true
+            return
+        }
+        hasDeferredStaleRefresh = false
+        await serverStore.refreshStaleDataIfNeeded(
+            modelContext: modelContext,
+            policy: Self.autoRefreshPolicy
+        )
     }
 }

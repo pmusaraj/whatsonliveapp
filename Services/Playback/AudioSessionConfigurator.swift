@@ -2,13 +2,25 @@ import AVFoundation
 
 @MainActor
 enum AudioSessionConfigurator {
-    static func activatePlaybackSession() {
+    @discardableResult
+    static func configurePlaybackCategory() -> Bool {
         let session = AVAudioSession.sharedInstance()
-        #if os(tvOS)
-        try? session.setCategory(.playback, mode: .moviePlayback)
-        #else
-        try? session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])
-        #endif
-        try? session.setActive(true)
+        do {
+            try session.setCategory(.playback, mode: .moviePlayback)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    static func activatePlaybackSession() -> Bool {
+        guard configurePlaybackCategory() else { return false }
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            return true
+        } catch {
+            return false
+        }
     }
 }
