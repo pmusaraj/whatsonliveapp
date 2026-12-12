@@ -7,7 +7,8 @@ struct FavoriteGuideTimelineRow: View {
     let onSelectProgram: (GuideProgram) -> Void
     let onPlayChannel: () -> Void
     var onInspectChannel: () -> Void = {}
-    var onRemoveFavorite: () -> Void = {}
+    var onToggleFavorite: () -> Void = {}
+    var onRemoveFromRecent: (() -> Void)? = nil
 
     private var positionedPrograms: [(program: GuideProgram, x: Double, width: Double)] {
         row.programs.compactMap { program in
@@ -127,6 +128,15 @@ struct FavoriteGuideTimelineRow: View {
     private var rowContextMenu: some View {
         Button("Watch Now", systemImage: "play.fill", action: onPlayChannel)
         Button("Channel Info", systemImage: "info.circle", action: onInspectChannel)
-        Button("Remove from Favorites", systemImage: "star.slash", role: .destructive, action: onRemoveFavorite)
+        if let onRemoveFromRecent {
+            Button(
+                row.channel.isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                systemImage: row.channel.isFavorite ? "star.slash" : "star",
+                action: onToggleFavorite
+            )
+            Button("Remove from Recent", systemImage: "clock.badge.xmark", role: .destructive, action: onRemoveFromRecent)
+        } else {
+            Button("Remove from Favorites", systemImage: "star.slash", role: .destructive, action: onToggleFavorite)
+        }
     }
 }

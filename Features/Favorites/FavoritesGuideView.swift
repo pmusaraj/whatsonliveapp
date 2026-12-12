@@ -11,10 +11,8 @@ struct FavoritesGuideView: View {
     @Environment(PlayerStore.self) private var playerStore
 
     @Query(sort: \XtreamServer.createdAt) private var servers: [XtreamServer]
-    #if !os(tvOS)
-    @Query(filter: #Predicate<LiveChannel> { $0.isFavorite == true }, sort: \LiveChannel.name)
-    private var favoriteChannels: [LiveChannel]
-    #endif
+
+    var mode: ChannelGuideMode = .favorites
 
     @State private var viewModel = FavoritesGuideViewModel()
     #if os(tvOS)
@@ -40,7 +38,7 @@ struct FavoritesGuideView: View {
     }
 
     private var reloadTrigger: String {
-        "\(serverStore.catalogRevision)|\(serverStore.epgRevision)|\(serverStore.favoritesRevision)|\(servers.count)"
+        "\(serverStore.catalogRevision)|\(serverStore.epgRevision)|\(serverStore.favoritesRevision)|\(mode == .recent ? serverStore.recentRevision : 0)|\(servers.count)"
     }
 
     private var activePlayingChannelID: String? {
@@ -50,22 +48,6 @@ struct FavoritesGuideView: View {
         playingChannelID
         #endif
     }
-
-    #if !os(tvOS)
-    private var favoriteChannelsByID: [String: LiveChannel] {
-        Dictionary(uniqueKeysWithValues: favoriteChannels.map { ($0.id, $0) })
-    }
-
-    private var favoriteMatchedChannels: [MatchedChannel] {
-        viewModel.rows.compactMap { row in
-            guard let channel = favoriteChannelsByID[row.id],
-                  let server = serversByID[channel.serverID] else {
-                return nil
-            }
-            return makeMatchedChannel(for: channel, server: server)
-        }
-    }
-    #endif
 
     var body: some View {
         #if os(tvOS)
@@ -89,9 +71,13 @@ struct FavoritesGuideView: View {
         Group {
             if servers.isEmpty {
                 ContentUnavailableView {
-                    Label("No Xtream Servers", systemImage: "tv")
+                    Label("No Servers Connected", systemImage: "tv")
                 } description: {
-                    Text("Add an Xtream server in Settings to star favorite channels.")
+                    Text(
+                        mode == .favorites
+                            ? "Add a server or playlist in Settings to star favorite channels."
+                            : "Add a server or playlist in Settings to start watching channels."
+                    )
                 } actions: {
                     Button("Go to Settings") {
                         appStore.selectedTab = .settings
@@ -100,9 +86,17 @@ struct FavoritesGuideView: View {
                 }
             } else if viewModel.rows.isEmpty {
                 ContentUnavailableView {
-                    Label("No Favorite Channels", systemImage: "star")
+                    if mode == .favorites {
+                        Label("No Favorite Channels", systemImage: "star")
+                    } else {
+                        Label("No Recently Watched Channels", systemImage: "clock")
+                    }
                 } description: {
-                    Text("Star channels from Live games or the Channels tab to build your personal TV Guide.")
+                    Text(
+                        mode == .favorites
+                            ? "Star channels from Live games or the Channels tab to build your personal TV Guide."
+                            : "Channels you watch from Live games, Favorites, or the Channels tab will appear here."
+                    )
                 } actions: {
                     Button("Browse Channels") {
                         appStore.selectedTab = .channels
@@ -126,13 +120,13 @@ struct FavoritesGuideView: View {
                             ChannelInlinePlayerBar(
                                 channel: activeRow.channel,
                                 subtitle: liveTitle,
-                                channels: favoriteMatchedChannels,
+                                channels: viewModel.matchedChannels,
                                 isRegularWidth: usesRegularWidthMetrics,
-                                ownsActivePlayback: playerStore.restoreDestination == .favorites(channelID: activeRow.channel.id),
+                                ownsActivePlayback: playerStore.restoreDestination == mode.restoreDestination(channelID: activeRow.channel.id),
                                 onSelectChannel: selectMatchedChannel,
                                 onToggleFavorite: toggleFavoriteFromDrawer,
                                 onRetry: retryInlinePlayback,
-                                onNextChannel: playNextFavoriteChannel,
+                                onNextChannel: playNextChannel,
                                 onClose: stopInlinePlayback,
                                 onOpenSettings: {
                                     appStore.selectedTab = .settings
@@ -156,9 +150,12 @@ struct FavoritesGuideView: View {
                                                 onInspect: {
                                                     inspectedChannel = fetchChannel(id: row.id)
                                                 },
-                                                onRemoveFavorite: {
-                                                    removeFavorite(channelID: row.id)
-                                                }
+                                                onToggleFavorite: {
+                                                    toggleFavorite(channelID: row.id)
+                                                },
+                                                onRemoveFromRecent: mode == .recent ? {
+                                                    removeFromRecent(channelID: row.id)
+                                                } : nil
                                             )
                                         }
                                     } header: {
@@ -188,9 +185,12 @@ struct FavoritesGuideView: View {
                                                     onInspectChannel: {
                                                         inspectedChannel = fetchChannel(id: row.id)
                                                     },
-                                                    onRemoveFavorite: {
-                                                        removeFavorite(channelID: row.id)
-                                                    }
+                                                    onToggleFavorite: {
+                                                        toggleFavorite(channelID: row.id)
+                                                    },
+                                                    onRemoveFromRecent: mode == .recent ? {
+                                                        removeFromRecent(channelID: row.id)
+                                                    } : nil
                                                 )
                                             }
                                         } header: {
@@ -212,11 +212,11 @@ struct FavoritesGuideView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.canvasBackground)
             .task(id: reloadTrigger) {
-                await reloadFavorites(forceRefreshEPG: false)
+                await reloadGuide(forceRefreshEPG: false)
             }
             .onChange(of: sportsGridStore.matchedChannelsByEventID) {
                 Task {
-                    await reloadFavorites(forceRefreshEPG: false)
+                    await reloadGuide(forceRefreshEPG: false)
                 }
             }
             #if !os(tvOS)
@@ -271,12 +271,16 @@ struct FavoritesGuideView: View {
         tvSession = TVChannelSession.build(
             initialChannelID: channelID,
             orderedChannelIDs: viewModel.rows.map(\.id),
-            contextTitle: "Favorites",
+            contextTitle: mode.contextTitle,
             modelContext: modelContext,
             serversByID: serversByID
         )
         #else
-        guard let channel = favoriteChannelsByID[channelID] ?? fetchChannel(id: channelID),
+        if let matched = viewModel.matchedChannels.first(where: { $0.channel.id == channelID }) {
+            selectMatchedChannel(matched)
+            return
+        }
+        guard let channel = fetchChannel(id: channelID),
               let server = serversByID[channel.serverID] else {
             return
         }
@@ -284,13 +288,27 @@ struct FavoritesGuideView: View {
         #endif
     }
 
-    private func removeFavorite(channelID: String) {
+    private func toggleFavorite(channelID: String) {
+        #if !os(tvOS)
+        if mode == .favorites && playingChannelID == channelID {
+            stopInlinePlayback()
+        }
+        #endif
+        serverStore.toggleFavorite(channelID: channelID, modelContext: modelContext)
+        #if !os(tvOS)
+        if let active = playerStore.activeChannel, active.channel.id == channelID {
+            playerStore.activeChannel = active.withFavorite(!active.channel.isFavorite)
+        }
+        #endif
+    }
+
+    private func removeFromRecent(channelID: String) {
         #if !os(tvOS)
         if playingChannelID == channelID {
             stopInlinePlayback()
         }
         #endif
-        serverStore.toggleFavorite(channelID: channelID, modelContext: modelContext)
+        serverStore.removeFromRecent(channelID: channelID, modelContext: modelContext)
     }
 
     #if !os(tvOS)
@@ -319,7 +337,7 @@ struct FavoritesGuideView: View {
             engineType: appStore.preferredEngine,
             autoDeinterlace: appStore.hardwareDeinterlace,
             allowsPiP: appStore.backgroundPiPEnabled,
-            restoreDestination: .favorites(channelID: matched.channel.id)
+            restoreDestination: mode.restoreDestination(channelID: matched.channel.id)
         )
     }
 
@@ -340,8 +358,8 @@ struct FavoritesGuideView: View {
         )
     }
 
-    private func playNextFavoriteChannel() {
-        let channels = favoriteMatchedChannels
+    private func playNextChannel() {
+        let channels = viewModel.matchedChannels
         guard let next = playerStore.healthTracker.nextHealthyChannel(
             after: playerStore.activeChannel?.channel.id,
             in: channels
@@ -369,10 +387,11 @@ struct FavoritesGuideView: View {
     }
 
     private func handleTabChange(from oldTab: AppTab, to newTab: AppTab) {
-        if oldTab == .favorites && newTab != .favorites {
+        let targetTab = mode.tab
+        if oldTab == targetTab && newTab != targetTab {
             guard let playingID = playingChannelID,
                   playerStore.activeChannel?.channel.id == playingID,
-                  playerStore.restoreDestination == .favorites(channelID: playingID) else {
+                  playerStore.restoreDestination == mode.restoreDestination(channelID: playingID) else {
                 return
             }
 
@@ -385,10 +404,10 @@ struct FavoritesGuideView: View {
                 setPlayingChannelID(nil)
                 isInlineSurfaceSuppressed = false
             }
-        } else if oldTab != .favorites && newTab == .favorites {
+        } else if oldTab != targetTab && newTab == targetTab {
             pipHandoffTask?.cancel()
             pipHandoffTask = nil
-            guard case .favorites(let channelID) = playerStore.restoreDestination,
+            guard let channelID = mode.restoredChannelID(from: playerStore.restoreDestination),
                   playerStore.activeChannel?.channel.id == channelID,
                   playerStore.playbackState != .idle else {
                 return
@@ -398,7 +417,7 @@ struct FavoritesGuideView: View {
             if playerStore.isPiPActive || playerStore.isStartingPiP {
                 pipHandoffTask = Task {
                     try? await Task.sleep(for: .milliseconds(60))
-                    guard !Task.isCancelled, appStore.selectedTab == .favorites else { return }
+                    guard !Task.isCancelled, appStore.selectedTab == targetTab else { return }
                     playerStore.restoreFromPiPToInline()
                 }
             }
@@ -414,9 +433,9 @@ struct FavoritesGuideView: View {
             return
         }
 
-        if case .favorites(let channelID) = playerStore.restoreDestination,
+        if let channelID = mode.restoredChannelID(from: playerStore.restoreDestination),
            active.channel.id == channelID {
-            if appStore.selectedTab == .favorites {
+            if appStore.selectedTab == mode.tab {
                 setPlayingChannelID(channelID)
             }
         } else {
@@ -436,8 +455,9 @@ struct FavoritesGuideView: View {
         return try? modelContext.fetch(descriptor).first
     }
 
-    private func reloadFavorites(forceRefreshEPG: Bool) async {
-        await viewModel.loadFavorites(
+    private func reloadGuide(forceRefreshEPG: Bool) async {
+        await viewModel.loadChannels(
+            mode: mode,
             from: modelContext,
             sportsEvents: sportsGridStore.events,
             matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,

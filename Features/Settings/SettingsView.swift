@@ -11,7 +11,9 @@ struct SettingsView: View {
     @Query(sort: \XtreamServer.createdAt) private var servers: [XtreamServer]
 
     @State private var showingAddServer = false
-    #if !os(tvOS)
+    #if os(tvOS)
+    @State private var showingRateApp = false
+    #else
     @State private var syncError: String?
     @State private var isShowingSyncError = false
     #endif
@@ -39,7 +41,8 @@ struct SettingsView: View {
                 appVersionLabel: appVersionLabel,
                 onAddServer: { showingAddServer = true },
                 onTriggerCloudSync: triggerCloudSync,
-                onRefreshFeed: refreshFeed
+                onRefreshFeed: refreshFeed,
+                onRateApp: { showingRateApp = true }
             )
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: SettingsRoute.self) { route in
@@ -57,6 +60,9 @@ struct SettingsView: View {
         }
         .fullScreenCover(isPresented: $showingAddServer) {
             AddXtreamServerView(editingServer: nil)
+        }
+        .fullScreenCover(isPresented: $showingRateApp) {
+            TVRateAppView()
         }
         .task(id: countsReloadKey) {
             refreshServerCounts()
@@ -219,14 +225,21 @@ struct SettingsView: View {
                             .listRowBackground(Theme.surfacePrimary)
 
                         #if !os(tvOS)
-                        if let privacyURL = URL(string: "https://heywhatson.tv/privacy/") {
+                        if let writeReviewURL = AppStoreLinks.writeReviewURL {
+                            Link(destination: writeReviewURL) {
+                                Label("Rate What's On Live", systemImage: "star")
+                            }
+                            .listRowBackground(Theme.surfacePrimary)
+                        }
+
+                        if let privacyURL = AppStoreLinks.privacyURL {
                             Link(destination: privacyURL) {
                                 Label("Privacy Policy", systemImage: "hand.raised")
                             }
                             .listRowBackground(Theme.surfacePrimary)
                         }
 
-                        if let supportURL = URL(string: "https://heywhatson.tv/support/") {
+                        if let supportURL = AppStoreLinks.supportURL {
                             Link(destination: supportURL) {
                                 Label("Support & FAQ", systemImage: "questionmark.circle")
                             }

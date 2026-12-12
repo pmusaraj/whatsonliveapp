@@ -23,6 +23,7 @@ final class LiveChannel {
     var directStreamURL: String = ""
     var streamUserAgent: String = ""
     var resolvedEPGChannelID: String = ""
+    var lastWatchedAt: Date? = nil
 
     init(
         serverID: UUID,
@@ -43,7 +44,8 @@ final class LiveChannel {
         isFavorite: Bool = false,
         directStreamURL: String = "",
         streamUserAgent: String = "",
-        resolvedEPGChannelID: String = ""
+        resolvedEPGChannelID: String = "",
+        lastWatchedAt: Date? = nil
     ) {
         self.id = "\(serverID.uuidString):\(streamID)"
         self.serverID = serverID
@@ -65,6 +67,7 @@ final class LiveChannel {
         self.directStreamURL = directStreamURL
         self.streamUserAgent = streamUserAgent
         self.resolvedEPGChannelID = resolvedEPGChannelID
+        self.lastWatchedAt = lastWatchedAt
     }
 
     var region: BroadcastRegion {

@@ -11,6 +11,7 @@ final class FavoritesGuideViewModel {
     private let xtreamClient = XtreamClient()
 
     private(set) var rows: [FavoriteGuideRowData] = []
+    private(set) var matchedChannels: [MatchedChannel] = []
     private(set) var isRefreshingEPG = false
 
     private var epgCacheByChannelID: [String: (fetchedAt: Date, programs: [GuideProgram])] = [:]
@@ -18,6 +19,30 @@ final class FavoritesGuideViewModel {
     private var refreshGeneration = 0
 
     func loadFavorites(
+        from modelContext: ModelContext,
+        sportsEvents: [SportsEvent],
+        matchedChannelsByEventID: [String: [MatchedChannel]],
+        now: Date,
+        forceRefreshEPG: Bool,
+        preferredRegions: [BroadcastRegion] = BroadcastRegion.priorityRegions,
+        initialHeyWhatsOnSchedules: [HeyWhatsOnChannelSchedule] = [],
+        fetchHeyWhatsOnSchedules: (@MainActor @Sendable (_ regions: [BroadcastRegion], _ forceRefresh: Bool) async -> [HeyWhatsOnChannelSchedule])? = nil
+    ) async {
+        await loadChannels(
+            mode: .favorites,
+            from: modelContext,
+            sportsEvents: sportsEvents,
+            matchedChannelsByEventID: matchedChannelsByEventID,
+            now: now,
+            forceRefreshEPG: forceRefreshEPG,
+            preferredRegions: preferredRegions,
+            initialHeyWhatsOnSchedules: initialHeyWhatsOnSchedules,
+            fetchHeyWhatsOnSchedules: fetchHeyWhatsOnSchedules
+        )
+    }
+
+    func loadChannels(
+        mode: ChannelGuideMode,
         from modelContext: ModelContext,
         sportsEvents: [SportsEvent],
         matchedChannelsByEventID: [String: [MatchedChannel]],
@@ -37,13 +62,49 @@ final class FavoritesGuideViewModel {
             ])
         }
 
-        let favoriteDescriptor = FetchDescriptor<LiveChannel>(
-            predicate: #Predicate { $0.isFavorite == true },
-            sortBy: [SortDescriptor(\.name)]
-        )
-        let favorites = (try? modelContext.fetch(favoriteDescriptor)) ?? []
+        let channels: [LiveChannel] = switch mode {
+        case .favorites:
+            (try? modelContext.fetch(
+                FetchDescriptor<LiveChannel>(
+                    predicate: #Predicate { $0.isFavorite == true },
+                    sortBy: [SortDescriptor(\.name)]
+                )
+            )) ?? []
+        case .recent:
+            Array(
+                ((try? modelContext.fetch(
+                    FetchDescriptor<LiveChannel>(
+                        predicate: #Predicate { $0.lastWatchedAt != nil }
+                    )
+                )) ?? [])
+                .sorted { lhs, rhs in
+                    let lhsDate = lhs.lastWatchedAt ?? .distantPast
+                    let rhsDate = rhs.lastWatchedAt ?? .distantPast
+                    if lhsDate != rhsDate {
+                        return lhsDate > rhsDate
+                    }
+                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                }
+                .prefix(ServerStore.maxRecentChannels)
+            )
+        }
+
         let servers = (try? modelContext.fetch(FetchDescriptor<XtreamServer>())) ?? []
         let serversByID = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0.toSummary()) })
+
+        matchedChannels = channels.compactMap { channel in
+            guard let server = serversByID[channel.serverID] else { return nil }
+            return MatchedChannel(
+                id: "direct:\(channel.id)",
+                channel: channel.toSnapshot(),
+                serverName: server.name,
+                serverColorToken: server.colorToken,
+                preferredFormat: server.preferredFormat,
+                matchTier: .networkMatch,
+                matchReason: channel.categoryName.isEmpty ? "Live channel" : channel.categoryName,
+                score: 0
+            )
+        }
 
         let windowStart = GuideTimelineMetrics.floorToHalfHour(now)
         let windowEnd = windowStart.addingTimeInterval(16 * 1800)
@@ -80,7 +141,7 @@ final class FavoritesGuideViewModel {
             let localGuidePrograms: [GuideProgram]
         }
 
-        let prepared: [PreparedFavorite] = favorites.map { channel in
+        let prepared: [PreparedFavorite] = channels.map { channel in
             let server = serversByID[channel.serverID]
             let categoryKey = "\(channel.serverID.uuidString):\(channel.categoryID)"
             let localGuidePrograms = ChannelScheduleMatcher.localEPGPrograms(
@@ -107,7 +168,7 @@ final class FavoritesGuideViewModel {
                 resolutionLabel: channel.resolutionTier.badgeLabel,
                 fpsLabel: channel.fpsHint.map { "\($0)fps" },
                 isAdult: false,
-                isFavorite: true,
+                isFavorite: channel.isFavorite,
                 searchableText: ""
             )
             return PreparedFavorite(

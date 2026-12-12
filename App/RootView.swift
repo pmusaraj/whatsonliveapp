@@ -55,6 +55,9 @@ struct RootView: View {
         rootShell
             .task {
                 cloudSyncStore.configure(modelContext: modelContext, appStore: appStore, serverStore: serverStore)
+                playerStore.onPlaybackStarted = { channelID in
+                    serverStore.recordChannelWatched(channelID: channelID, modelContext: modelContext)
+                }
 
                 let savedVersion = UserDefaults.standard.integer(forKey: Self.normalizerVersionKey)
                 if savedVersion < Self.currentNormalizerVersion {
@@ -123,10 +126,10 @@ struct RootView: View {
                 Text("Live")
             }
 
-            Tab(value: AppTab.schedule) {
-                ScheduleView()
+            Tab(value: AppTab.recent) {
+                RecentGuideView()
             } label: {
-                Text("Schedule")
+                Text("Recent")
             }
 
             Tab(value: AppTab.favorites) {
@@ -195,9 +198,9 @@ struct RootView: View {
                                         .frame(width: pageWidth, height: pageHeight)
                                         .id(AppTab.live)
 
-                                    ScheduleView()
+                                    RecentGuideView()
                                         .frame(width: pageWidth, height: pageHeight)
-                                        .id(AppTab.schedule)
+                                        .id(AppTab.recent)
 
                                     FavoritesGuideView()
                                         .frame(width: pageWidth, height: pageHeight)
@@ -355,6 +358,9 @@ struct RootView: View {
         case .favorites:
             navigationPath = NavigationPath()
             selectTab(.favorites)
+        case .recent:
+            navigationPath = NavigationPath()
+            selectTab(.recent)
         }
     }
 

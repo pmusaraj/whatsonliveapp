@@ -6,7 +6,8 @@ struct FavoriteGuideChannelCell: View {
     var isPlaying: Bool = false
     let onPlay: () -> Void
     let onInspect: () -> Void
-    let onRemoveFavorite: () -> Void
+    let onToggleFavorite: () -> Void
+    var onRemoveFromRecent: (() -> Void)? = nil
 
     private var subtitleLabel: String {
         if let resolution = row.channel.resolutionLabel {
@@ -78,7 +79,16 @@ struct FavoriteGuideChannelCell: View {
         .contextMenu {
             Button("Watch Now", systemImage: "play.fill", action: onPlay)
             Button("Channel Info", systemImage: "info.circle", action: onInspect)
-            Button("Remove from Favorites", systemImage: "star.slash", role: .destructive, action: onRemoveFavorite)
+            if let onRemoveFromRecent {
+                Button(
+                    row.channel.isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                    systemImage: row.channel.isFavorite ? "star.slash" : "star",
+                    action: onToggleFavorite
+                )
+                Button("Remove from Recent", systemImage: "clock.badge.xmark", role: .destructive, action: onRemoveFromRecent)
+            } else {
+                Button("Remove from Favorites", systemImage: "star.slash", role: .destructive, action: onToggleFavorite)
+            }
         }
     }
 }

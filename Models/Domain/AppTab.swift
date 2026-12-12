@@ -2,18 +2,18 @@ import Foundation
 
 enum AppTab: Hashable, Sendable {
     case live
-    case schedule
+    case recent
     case favorites
     case channels
     case settings
     case search
 
-    static let iOSOrderedTabs: [AppTab] = [.live, .schedule, .favorites, .channels, .settings]
+    static let iOSOrderedTabs: [AppTab] = [.live, .recent, .favorites, .channels, .settings]
 
     var title: String {
         switch self {
         case .live: "Live"
-        case .schedule: "Schedule"
+        case .recent: "Recent"
         case .favorites: "Favorites"
         case .channels: "Channels"
         case .settings: "Settings"
@@ -24,7 +24,7 @@ enum AppTab: Hashable, Sendable {
     var systemImage: String {
         switch self {
         case .live: "dot.radiowaves.left.and.right"
-        case .schedule: "calendar"
+        case .recent: "clock"
         case .favorites: "star.fill"
         case .channels: "tv"
         case .settings: "gearshape"

@@ -5,6 +5,8 @@ import SwiftData
 @Observable
 @MainActor
 final class ServerStore {
+    static let maxRecentChannels = 30
+
     private let xtreamClient: XtreamClient
     private let m3uClient: M3UClient
     private let xmltvParser: XMLTVParser
@@ -16,6 +18,7 @@ final class ServerStore {
     private(set) var matchingRevision = 0
     private(set) var epgRevision = 0
     private(set) var favoritesRevision = 0
+    private(set) var recentRevision = 0
     private(set) var lastFavoriteChange: FavoriteChange?
 
     @ObservationIgnored var pendingSyncedEnabledCategoryIDs: [UUID: Set<String>] = [:]
@@ -415,7 +418,15 @@ final class ServerStore {
         )
         let existingChannels = try modelContext.fetch(existingChannelsDescriptor)
         var existingChannelsByStreamID: [Int: LiveChannel] = [:]
+        var lastWatchedAtByStreamID: [Int: Date] = [:]
         for channel in existingChannels {
+            if let watchedAt = channel.lastWatchedAt {
+                if let current = lastWatchedAtByStreamID[channel.streamID] {
+                    lastWatchedAtByStreamID[channel.streamID] = max(current, watchedAt)
+                } else {
+                    lastWatchedAtByStreamID[channel.streamID] = watchedAt
+                }
+            }
             if existingChannelsByStreamID[channel.streamID] == nil {
                 existingChannelsByStreamID[channel.streamID] = channel
             } else {
@@ -441,6 +452,7 @@ final class ServerStore {
             )
             let isFavorite = favoriteStreamIDs.contains(item.streamID)
             let resolvedEPGID = resolvedEPGIDByStreamID[item.streamID] ?? ""
+            let lastWatchedAt = lastWatchedAtByStreamID[item.streamID]
 
             if let existingChannel = existingChannelsByStreamID.removeValue(forKey: item.streamID) {
                 existingChannel.name = item.name
@@ -460,6 +472,7 @@ final class ServerStore {
                 existingChannel.directStreamURL = item.directStreamURL
                 existingChannel.streamUserAgent = item.streamUserAgent
                 existingChannel.resolvedEPGChannelID = resolvedEPGID
+                existingChannel.lastWatchedAt = lastWatchedAt
             } else {
                 let channel = LiveChannel(
                     serverID: serverID,
@@ -480,7 +493,8 @@ final class ServerStore {
                     isFavorite: isFavorite,
                     directStreamURL: item.directStreamURL,
                     streamUserAgent: item.streamUserAgent,
-                    resolvedEPGChannelID: resolvedEPGID
+                    resolvedEPGChannelID: resolvedEPGID,
+                    lastWatchedAt: lastWatchedAt
                 )
                 modelContext.insert(channel)
             }
@@ -543,6 +557,50 @@ final class ServerStore {
         )
         matchingRevision += 1
         onFavoritesChanged?(channel.serverID)
+    }
+
+    func recordChannelWatched(channelID: String, at watchedAt: Date = .now, modelContext: ModelContext) {
+        var descriptor = FetchDescriptor<LiveChannel>(
+            predicate: #Predicate { $0.id == channelID }
+        )
+        descriptor.fetchLimit = 1
+        guard let channel = try? modelContext.fetch(descriptor).first else { return }
+
+        channel.lastWatchedAt = watchedAt
+
+        let recentDescriptor = FetchDescriptor<LiveChannel>(
+            predicate: #Predicate { $0.lastWatchedAt != nil }
+        )
+        let recentChannels = ((try? modelContext.fetch(recentDescriptor)) ?? []).sorted { lhs, rhs in
+            let lhsDate = lhs.lastWatchedAt ?? .distantPast
+            let rhsDate = rhs.lastWatchedAt ?? .distantPast
+            if lhsDate != rhsDate {
+                return lhsDate > rhsDate
+            }
+            return lhs.id < rhs.id
+        }
+        if recentChannels.count > Self.maxRecentChannels {
+            for overflowChannel in recentChannels.dropFirst(Self.maxRecentChannels) {
+                overflowChannel.lastWatchedAt = nil
+            }
+        }
+
+        try? modelContext.save()
+        recentRevision += 1
+    }
+
+    func removeFromRecent(channelID: String, modelContext: ModelContext) {
+        var descriptor = FetchDescriptor<LiveChannel>(
+            predicate: #Predicate { $0.id == channelID }
+        )
+        descriptor.fetchLimit = 1
+        guard let channel = try? modelContext.fetch(descriptor).first,
+              channel.lastWatchedAt != nil else {
+            return
+        }
+        channel.lastWatchedAt = nil
+        try? modelContext.save()
+        recentRevision += 1
     }
 
     func reNormalizeStoredData(modelContext: ModelContext, enableNewlyDetectedCategories: Bool) {
@@ -614,7 +672,7 @@ final class ServerStore {
         var allowedChannelIDs = Set<String>()
         var channelTargets: [XMLTVChannelTarget] = []
         for channel in serverChannels {
-            let isEligible = categories.isEmpty || channel.isFavorite || enabledCategoryIDs.contains(channel.categoryID)
+            let isEligible = categories.isEmpty || channel.isFavorite || channel.lastWatchedAt != nil || enabledCategoryIDs.contains(channel.categoryID)
             guard isEligible else { continue }
 
             let stripped = HeyWhatsOnClient.stripProviderPrefix(from: channel.epgChannelID)

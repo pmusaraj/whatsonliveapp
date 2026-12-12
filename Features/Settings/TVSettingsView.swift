@@ -14,6 +14,7 @@ struct TVSettingsView: View {
     let onAddServer: () -> Void
     let onTriggerCloudSync: () -> Void
     let onRefreshFeed: () -> Void
+    let onRateApp: () -> Void
 
     private var preferredRegionsSummary: String {
         let regions = appStore.preferredRegions
@@ -204,6 +205,13 @@ struct TVSettingsView: View {
                     trailingColor: Theme.textSecondary,
                     isLoading: sportsGridStore.isLoading,
                     action: onRefreshFeed
+                )
+
+                TVSettingsActionRow(
+                    title: "Rate What's On Live",
+                    trailingText: "QR Code",
+                    trailingColor: Theme.textSecondary,
+                    action: onRateApp
                 )
             }
         }

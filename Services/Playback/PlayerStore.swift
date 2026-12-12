@@ -65,6 +65,7 @@ final class PlayerStore: PlaybackEngineDelegate {
     private var currentRequest: PlaybackRequest?
     private var currentServerID: UUID?
     private var zapGeneration = 0
+    private var lastRecordedWatchGeneration = -1
     private var reconnectAttempt = 0
     private var zapTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -72,6 +73,8 @@ final class PlayerStore: PlaybackEngineDelegate {
     private var failureDiagnosisTask: Task<Void, Never>?
     @ObservationIgnored
     private var pipStartupTask: Task<Void, Never>?
+    @ObservationIgnored
+    var onPlaybackStarted: (@MainActor (String) -> Void)?
 
     init(
         initialEngineType: PlaybackEngineType = .vlc,
@@ -518,6 +521,10 @@ final class PlayerStore: PlaybackEngineDelegate {
             errorMessage = nil
             if let channelID = activeChannel?.channel.id {
                 healthTracker.recordSuccess(channelID: channelID)
+                if lastRecordedWatchGeneration != zapGeneration {
+                    lastRecordedWatchGeneration = zapGeneration
+                    onPlaybackStarted?(channelID)
+                }
             }
         }
     }

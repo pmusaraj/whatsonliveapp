@@ -5,4 +5,5 @@ enum PlaybackRestoreDestination: Equatable, Sendable {
     case channel(channelID: String)
     case channels(channelID: String)
     case favorites(channelID: String)
+    case recent(channelID: String)
 }
