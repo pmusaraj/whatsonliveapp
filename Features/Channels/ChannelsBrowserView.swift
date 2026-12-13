@@ -273,6 +273,9 @@ struct ChannelsBrowserView: View {
         .onChange(of: playerStore.playbackState) {
             syncInlineStateWithPlayerStore()
         }
+        .onChange(of: playerStore.isDetachedAudioActive) {
+            syncInlineStateWithPlayerStore()
+        }
         .fullscreenPlaybackPresentation(
             controller: fullscreenController,
             ownsActivePlayback: ownsInlinePlayback,
@@ -456,6 +459,9 @@ struct ChannelsBrowserView: View {
                 }
             }
             isInlineSurfaceSuppressed = false
+            if playerStore.isDetachedAudioActive {
+                playerStore.restoreFromDetachedAudio()
+            }
             if playerStore.isPiPActive || playerStore.isStartingPiP {
                 pipHandoffTask = Task {
                     try? await Task.sleep(for: .milliseconds(60))
@@ -478,12 +484,15 @@ struct ChannelsBrowserView: View {
 
         if case .channels(let channelID) = playerStore.restoreDestination,
            active.channel.id == channelID {
-            if appStore.selectedTab == .channels && playingItem?.id != channelID {
-                let resolved = viewModel.item(for: channelID) ?? makeBrowserItem(from: active)
-                setPlayingItem(resolved)
-                if inlineDrawerChannels.isEmpty {
-                    inlineDrawerChannels = [active]
+            if appStore.selectedTab == .channels && !playerStore.isDetachedAudioActive {
+                if playingItem?.id != channelID {
+                    let resolved = viewModel.item(for: channelID) ?? makeBrowserItem(from: active)
+                    setPlayingItem(resolved)
+                    if inlineDrawerChannels.isEmpty {
+                        inlineDrawerChannels = [active]
+                    }
                 }
+                isInlineSurfaceSuppressed = false
             }
         } else {
             pipHandoffTask?.cancel()

@@ -124,7 +124,9 @@ final class FullscreenPresentationController {
             return
         }
         #if os(tvOS)
-        if shouldStopPlaybackOnDisappear(playerStore: playerStore) {
+        if playerStore.canContinueAudioOnScreenExit {
+            _ = playerStore.transitionToPiPOnScreenExit()
+        } else if shouldStopPlaybackOnDisappear(playerStore: playerStore) {
             playerStore.stop()
         }
         #else
@@ -138,6 +140,7 @@ final class FullscreenPresentationController {
             && !playerStore.isTransitioningFullscreen
             && !playerStore.isPiPActive
             && !playerStore.isStartingPiP
+            && !playerStore.isDetachedAudioActive
     }
 
     #if !os(tvOS)

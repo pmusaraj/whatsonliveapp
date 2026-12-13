@@ -579,6 +579,209 @@ struct AutoPiPFallbackTests {
         }
     }
 
+    @Test("Radio audio-only playback stays active in detached audio mode on screen exit and restores cleanly")
+    func radioDetachedAudioPreservesPlaybackAndAnchorsRenderView() async throws {
+        let scene = try #require(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+
+        let anchorHost = VideoRenderHostView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let inlineHost = VideoRenderHostView(frame: CGRect(x: 0, y: 0, width: 390, height: 80))
+        window.addSubview(anchorHost)
+        window.addSubview(inlineHost)
+        defer {
+            inlineHost.removeFromSuperview()
+            anchorHost.removeFromSuperview()
+        }
+
+        let avMock = MockPlaybackEngine(engineType: .avPlayer)
+        avMock.canStartPiP = false
+        let store = PlayerStore(
+            initialEngineType: .avPlayer,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            engineFactory: { _ in avMock }
+        )
+        store.registerPiPAnchorHost(anchorHost)
+
+        let server = makeServer(format: .m3u8)
+        let radio = makeRadioChannel(serverID: server.id, streamID: 960, name: "talkSPORT")
+
+        store.registerVideoSurfaceVisible()
+        store.zap(
+            to: radio,
+            server: server,
+            engineType: .avPlayer,
+            autoDeinterlace: true,
+            allowsPiP: false,
+            restoreDestination: .channels(channelID: radio.channel.id)
+        )
+        await waitUntil { store.playbackState == .playing }
+
+        inlineHost.attach(avMock.renderView)
+        #expect(store.isPlayingAudioOnly)
+        #expect(store.canContinueAudioOnScreenExit)
+        #expect(store.transitionToPiPOnScreenExit())
+
+        store.unregisterVideoSurfaceVisible()
+        inlineHost.removeFromSuperview()
+
+        #expect(store.isDetachedAudioActive)
+        #expect(!store.isPiPActive)
+        #expect(!store.isStartingPiP)
+        #expect(!avMock.events.contains("startPiP"))
+        #expect(store.playbackState == .playing)
+        #expect(avMock.renderView.superview === anchorHost)
+
+        let beforeSurfacePrep = avMock.prepareTransitionCount
+        store.restoreFromDetachedAudio()
+        inlineHost.attach(avMock.renderView)
+        store.registerVideoSurfaceVisible()
+
+        #expect(!store.isDetachedAudioActive)
+        #expect(store.playbackState == .playing)
+        #expect(avMock.prepareTransitionCount == beforeSurfacePrep + 1)
+    }
+
+    @Test("Detached radio handles pause, retry, TV zap reset, and explicit stop accurately")
+    func radioPauseStopRetryAndTVZapLifecycle() async {
+        let vlcMock = MockPlaybackEngine(engineType: .vlc)
+        vlcMock.canStartPiP = false
+        let store = PlayerStore(
+            initialEngineType: .vlc,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            engineFactory: { _ in vlcMock }
+        )
+
+        let server = makeServer(format: .auto)
+        let radio = makeRadioChannel(serverID: server.id, streamID: 961, name: "BBC Radio 5 Live")
+        let tv = makeMatchedChannel(serverID: server.id, streamID: 962, name: "Sky Sports Main")
+
+        // 1. Paused on originating screen -> stops cleanly on screen exit.
+        store.zap(
+            to: radio,
+            server: server,
+            engineType: .vlc,
+            autoDeinterlace: true,
+            allowsPiP: true,
+            restoreDestination: .favorites(channelID: radio.channel.id)
+        )
+        await waitUntil { store.playbackState == .playing }
+        store.togglePlayPause()
+        await waitUntil { store.playbackState == .paused }
+        #expect(!store.canContinueAudioOnScreenExit)
+        #expect(!store.transitionToPiPOnScreenExit())
+        #expect(!store.isDetachedAudioActive)
+        #expect(store.playbackState == .idle)
+
+        // 2. Playing -> detaches on screen exit; pausing afterward stays detached across transitions.
+        store.zap(
+            to: radio,
+            server: server,
+            engineType: .vlc,
+            autoDeinterlace: true,
+            allowsPiP: true,
+            restoreDestination: .favorites(channelID: radio.channel.id)
+        )
+        await waitUntil { store.playbackState == .playing }
+        #expect(store.transitionToPiPOnScreenExit())
+        #expect(store.isDetachedAudioActive)
+
+        store.togglePlayPause()
+        await waitUntil { store.playbackState == .paused }
+        #expect(store.isDetachedAudioActive)
+        #expect(store.transitionToPiPOnScreenExit())
+        #expect(store.isDetachedAudioActive)
+
+        // 3. Retry while detached preserves isDetachedAudioActive.
+        store.retryCurrentChannel(
+            serversByID: [server.id: server],
+            engineType: .vlc,
+            autoDeinterlace: true,
+            allowsPiP: true
+        )
+        #expect(store.isDetachedAudioActive)
+        await waitUntil { store.playbackState == .playing }
+        #expect(store.isDetachedAudioActive)
+
+        // 4. Zapping to a standard TV channel clears detached radio state.
+        store.zap(
+            to: tv,
+            server: server,
+            engineType: .vlc,
+            autoDeinterlace: true,
+            allowsPiP: true,
+            restoreDestination: .channels(channelID: tv.channel.id)
+        )
+        #expect(!store.isDetachedAudioActive)
+        await waitUntil { store.playbackState == .playing }
+
+        // 5. Explicit stop clears detached state on radio as well.
+        store.zap(to: radio, server: server, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing }
+        #expect(store.transitionToPiPOnScreenExit())
+        #expect(store.isDetachedAudioActive)
+        store.stop()
+        #expect(!store.isDetachedAudioActive)
+        #expect(store.playbackState == .idle)
+    }
+
+    @Test("Background transition does not start video PiP for playing radio streams")
+    func radioBackgroundDoesNotTriggerPiP() async {
+        let avMock = MockPlaybackEngine(engineType: .avPlayer)
+        let store = PlayerStore(
+            initialEngineType: .avPlayer,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            engineFactory: { _ in avMock }
+        )
+
+        let server = makeServer(format: .m3u8)
+        let radio = makeRadioChannel(serverID: server.id, streamID: 963, name: "RMC Sport")
+        store.zap(to: radio, server: server, engineType: .avPlayer, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing }
+
+        store.handleAppDidEnterBackground()
+        #expect(!avMock.events.contains("startPiP"))
+        #expect(store.playbackState == .playing)
+    }
+
+    private func makeRadioChannel(serverID: UUID, streamID: Int, name: String) -> MatchedChannel {
+        let snapshot = LiveChannelSnapshot(
+            id: "\(serverID.uuidString):\(streamID)",
+            serverID: serverID,
+            streamID: streamID,
+            name: name,
+            normalizedName: name,
+            canonicalNetworkID: nil,
+            region: .uk,
+            resolutionTier: .unknown,
+            fpsHint: nil,
+            isRaw: false,
+            isBackup: false,
+            isEventChannel: false,
+            categoryID: "9",
+            categoryName: "Radio",
+            epgChannelID: "",
+            iconURL: "",
+            isFavorite: false,
+            isRadio: true
+        )
+        return MatchedChannel(
+            id: "radio:\(streamID)",
+            channel: snapshot,
+            serverName: "Main IPTV",
+            serverColorToken: .blue,
+            preferredFormat: .m3u8,
+            matchTier: .networkMatch,
+            matchReason: "Sports Radio",
+            score: 100
+        )
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(2),
         condition: @MainActor () -> Bool

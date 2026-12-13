@@ -249,6 +249,9 @@ struct WatchChannelView: View {
 
     private func startPlaybackIfNeeded() {
         if playerStore.hasActiveSession(forChannelID: channel.id) {
+            if playerStore.isDetachedAudioActive {
+                playerStore.restoreFromDetachedAudio()
+            }
             #if !os(tvOS)
             if playerStore.isPiPActive || playerStore.isStartingPiP {
                 playerStore.restoreFromPiPToInline()

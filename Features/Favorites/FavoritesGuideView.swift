@@ -246,6 +246,9 @@ struct FavoritesGuideView: View {
             .onChange(of: playerStore.playbackState) {
                 syncInlineStateWithPlayerStore()
             }
+            .onChange(of: playerStore.isDetachedAudioActive) {
+                syncInlineStateWithPlayerStore()
+            }
             .fullscreenPlaybackPresentation(
                 controller: fullscreenController,
                 ownsActivePlayback: ownsInlinePlayback,
@@ -442,6 +445,9 @@ struct FavoritesGuideView: View {
             }
             setPlayingChannelID(channelID)
             isInlineSurfaceSuppressed = false
+            if playerStore.isDetachedAudioActive {
+                playerStore.restoreFromDetachedAudio()
+            }
             if playerStore.isPiPActive || playerStore.isStartingPiP {
                 pipHandoffTask = Task {
                     try? await Task.sleep(for: .milliseconds(60))
@@ -463,8 +469,9 @@ struct FavoritesGuideView: View {
 
         if let channelID = mode.restoredChannelID(from: playerStore.restoreDestination),
            active.channel.id == channelID {
-            if appStore.selectedTab == mode.tab {
+            if appStore.selectedTab == mode.tab && !playerStore.isDetachedAudioActive {
                 setPlayingChannelID(channelID)
+                isInlineSurfaceSuppressed = false
             }
         } else {
             pipHandoffTask?.cancel()

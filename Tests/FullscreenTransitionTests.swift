@@ -785,6 +785,76 @@ struct FullscreenTransitionTests {
         #expect(detachCallCount == 1)
     }
 
+    @Test("Navigating away from radio WatchChannel screen keeps detached audio playing without video PiP")
+    func handleHostDisappearKeepsRadioDetachedAudioAlive() async {
+        let mock = MockPlaybackEngine(engineType: .avPlayer)
+        mock.canStartPiP = false
+        let store = PlayerStore(
+            initialEngineType: .avPlayer,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            engineFactory: { _ in mock }
+        )
+
+        let server = makeServer()
+        let tvBase = makeMatchedChannel(serverID: server.id, streamID: 708, name: "talkSPORT")
+        var radioSnapshot = tvBase.channel
+        radioSnapshot.isRadio = true
+        radioSnapshot = LiveChannelSnapshot(
+            id: radioSnapshot.id,
+            serverID: radioSnapshot.serverID,
+            streamID: radioSnapshot.streamID,
+            name: radioSnapshot.name,
+            normalizedName: radioSnapshot.normalizedName,
+            canonicalNetworkID: radioSnapshot.canonicalNetworkID,
+            region: radioSnapshot.region,
+            resolutionTier: radioSnapshot.resolutionTier,
+            fpsHint: radioSnapshot.fpsHint,
+            isRaw: radioSnapshot.isRaw,
+            isBackup: radioSnapshot.isBackup,
+            isEventChannel: radioSnapshot.isEventChannel,
+            categoryID: "9",
+            categoryName: "Radio",
+            epgChannelID: "",
+            iconURL: "",
+            isFavorite: false,
+            isRadio: true
+        )
+        let radioChannel = MatchedChannel(
+            id: "radio:708",
+            channel: radioSnapshot,
+            serverName: tvBase.serverName,
+            serverColorToken: tvBase.serverColorToken,
+            preferredFormat: tvBase.preferredFormat,
+            matchTier: tvBase.matchTier,
+            matchReason: "Sports Radio",
+            score: tvBase.score
+        )
+
+        store.zap(
+            to: radioChannel,
+            server: server,
+            engineType: .avPlayer,
+            autoDeinterlace: true,
+            allowsPiP: true,
+            restoreDestination: .channel(channelID: radioChannel.channel.id)
+        )
+        await waitUntil { store.playbackState == .playing }
+
+        let owningController = FullscreenPresentationController()
+        owningController.handleHostDisappear(playerStore: store, ownsActivePlayback: true)
+
+        #expect(store.isDetachedAudioActive)
+        #expect(store.playbackState == .playing)
+        #expect(!mock.events.contains("startPiP"))
+        #expect(!owningController.shouldStopPlaybackOnDisappear(playerStore: store))
+
+        let secondaryController = FullscreenPresentationController()
+        secondaryController.handleHostDisappear(playerStore: store, ownsActivePlayback: false)
+        #expect(store.isDetachedAudioActive)
+        #expect(store.playbackState == .playing)
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(2),
         condition: @MainActor () -> Bool

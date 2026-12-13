@@ -1,3 +1,4 @@
+import MediaPlayer
 import Observation
 import UIKit
 
@@ -21,6 +22,7 @@ final class PlayerStore: PlaybackEngineDelegate {
     var isDeinterlaceEnabled = true
     var isPiPActive = false
     private(set) var isStartingPiP = false
+    private(set) var isDetachedAudioActive = false
     var isFullscreen = false
     private(set) var isTransitioningFullscreen = false
     private(set) var isExitingFullscreen = false
@@ -64,6 +66,14 @@ final class PlayerStore: PlaybackEngineDelegate {
         return false
     }
 
+    var canContinueAudioOnScreenExit: Bool {
+        currentRequest != nil
+            && activeChannel != nil
+            && isPlayingAudioOnly
+            && playbackState.isActiveSession
+            && playbackState != .paused
+    }
+
     private var activeEngine: any PlaybackEngine
     private let engineFactory: @MainActor (PlaybackEngineType) -> any PlaybackEngine
     private let sameServerTeardownDelay: Duration
@@ -102,6 +112,9 @@ final class PlayerStore: PlaybackEngineDelegate {
     private var failureDiagnosisTask: Task<Void, Never>?
     @ObservationIgnored
     private var pipStartupTask: Task<Void, Never>?
+    private var audioRemoteCommandsConfigured = false
+    @ObservationIgnored
+    private var audioRemoteCommandTargets: [(MPRemoteCommand, Any)] = []
     @ObservationIgnored
     var onPlaybackStarted: (@MainActor (String) -> Void)?
     @ObservationIgnored
@@ -148,7 +161,7 @@ final class PlayerStore: PlaybackEngineDelegate {
 
     func registerPiPAnchorHost(_ host: VideoRenderHostView) {
         pipAnchorHost = host
-        if (isPiPActive || isStartingPiP) && visibleVideoSurfaceCount == 0 && currentRequest != nil {
+        if (isPiPActive || isStartingPiP || isDetachedAudioActive) && visibleVideoSurfaceCount == 0 && currentRequest != nil {
             attachRenderViewToPiPAnchor()
         }
     }
@@ -160,7 +173,6 @@ final class PlayerStore: PlaybackEngineDelegate {
     }
 
     func attachRenderViewToPiPAnchor() {
-        #if !os(tvOS)
         guard let pipAnchorHost,
               pipAnchorHost.window != nil,
               activeEngine.renderView.superview !== pipAnchorHost else {
@@ -168,28 +180,29 @@ final class PlayerStore: PlaybackEngineDelegate {
         }
         activeEngine.prepareForSurfaceTransition()
         pipAnchorHost.attach(activeEngine.renderView)
-        #endif
     }
 
     func rescueRenderViewToPiPAnchorIfNeeded(from departingHost: VideoRenderHostView) {
-        #if !os(tvOS)
         guard currentRequest != nil,
               activeChannel != nil,
               activeEngine.renderView.superview === departingHost else {
             return
         }
         let shouldRescueForFullscreenExit = isExitingFullscreen || isTransitioningFullscreen
+        let shouldRescueForDetachedAudio = isDetachedAudioActive || canContinueAudioOnScreenExit
+        #if !os(tvOS)
         let shouldRescueForInlinePiP = !isFullscreen && (
             isPiPActive || isStartingPiP || (requestedAllowsPiP && playbackState.isActiveSession && playbackState != .paused)
         )
-        guard shouldRescueForFullscreenExit || shouldRescueForInlinePiP else {
+        #else
+        let shouldRescueForInlinePiP = false
+        #endif
+        guard shouldRescueForFullscreenExit || shouldRescueForInlinePiP || shouldRescueForDetachedAudio else {
             return
         }
         attachRenderViewToPiPAnchor()
-        #endif
     }
 
-    #if !os(tvOS)
     private func clearPiPAnchorIfNeeded() {
         guard let pipAnchorHost else { return }
         if activeEngine.renderView.superview === pipAnchorHost {
@@ -197,7 +210,6 @@ final class PlayerStore: PlaybackEngineDelegate {
         }
         pipAnchorHost.targetRenderView = nil
     }
-    #endif
 
     func hasActiveSession(forChannelID channelID: String) -> Bool {
         activeChannel?.channel.id == channelID && playbackState != .idle
@@ -273,6 +285,7 @@ final class PlayerStore: PlaybackEngineDelegate {
             pipStartupTask?.cancel()
             pipStartupTask = nil
             isStartingPiP = false
+            isDetachedAudioActive = false
             shouldRestoreWhenPiPStarts = false
             hasDiagnosedCurrentChannelFailure = false
             isDiagnosingFailure = false
@@ -297,9 +310,8 @@ final class PlayerStore: PlaybackEngineDelegate {
             consecutiveAudioOnlyTelemetryCount = 0
             errorMessage = "Could not build stream URL for \(channel.channel.name)."
             playbackState = .failed(errorMessage ?? "Invalid stream URL")
-            #if !os(tvOS)
             clearPiPAnchorIfNeeded()
-            #endif
+            syncAudioNowPlayingInfoIfNeeded()
 
             let previousTask = zapTask
             zapTask = Task { @MainActor [weak self] in
@@ -339,6 +351,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         pipStartupTask?.cancel()
         pipStartupTask = nil
         isStartingPiP = false
+        isDetachedAudioActive = false
         shouldRestoreWhenPiPStarts = false
         hasDiagnosedCurrentChannelFailure = false
         isDiagnosingFailure = false
@@ -359,6 +372,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         audioTracks = []
         consecutiveAudioOnlyTelemetryCount = 0
         playbackState = .connecting
+        syncAudioNowPlayingInfoIfNeeded()
 
         let previousTask = zapTask
         zapTask = Task { @MainActor [weak self] in
@@ -370,9 +384,7 @@ final class PlayerStore: PlaybackEngineDelegate {
             let hadPreviousRequest = self.currentRequest != nil
             self.currentRequest = nil
 
-            #if !os(tvOS)
             self.clearPiPAnchorIfNeeded()
-            #endif
             await self.activeEngine.stopAndTeardown()
             if hadPreviousRequest {
                 self.lastTeardownAt = ContinuousClock.now
@@ -399,6 +411,9 @@ final class PlayerStore: PlaybackEngineDelegate {
                 self.activeEngine = nextEngine
             }
 
+            if self.isDetachedAudioActive && self.visibleVideoSurfaceCount == 0 {
+                self.attachRenderViewToPiPAnchor()
+            }
             self.currentRequest = request
             self.currentServerID = server.id
             await self.activeEngine.load(request)
@@ -417,6 +432,7 @@ final class PlayerStore: PlaybackEngineDelegate {
               let server = serversByID[activeChannel.channel.serverID] else {
             return
         }
+        let preserveDetachedAudio = isDetachedAudioActive && isPlayingAudioOnly
         zap(
             to: activeChannel,
             server: server,
@@ -424,6 +440,11 @@ final class PlayerStore: PlaybackEngineDelegate {
             autoDeinterlace: autoDeinterlace,
             allowsPiP: allowsPiP
         )
+        if preserveDetachedAudio {
+            isDetachedAudioActive = true
+            attachRenderViewToPiPAnchor()
+            syncAudioNowPlayingInfoIfNeeded()
+        }
     }
 
     func zapToNextHealthyChannel(
@@ -481,13 +502,13 @@ final class PlayerStore: PlaybackEngineDelegate {
         isExitingFullscreen = false
         isPiPActive = false
         isStartingPiP = false
+        isDetachedAudioActive = false
         isRestoringFromPiP = false
         shouldRestoreWhenPiPStarts = false
         restoreDestination = nil
         pendingPiPRestore = nil
-        #if !os(tvOS)
         clearPiPAnchorIfNeeded()
-        #endif
+        teardownAudioNowPlayingIfOwned()
 
         let previousTask = zapTask
         zapTask = Task { @MainActor [weak self] in
@@ -550,10 +571,16 @@ final class PlayerStore: PlaybackEngineDelegate {
         #if !os(tvOS)
         guard currentRequest != nil,
               activeChannel != nil,
-              requestedAllowsPiP,
               playbackState.isActiveSession,
-              playbackState != .paused,
-              !isPiPActive else {
+              playbackState != .paused else {
+            return
+        }
+        if isPlayingAudioOnly {
+            AudioSessionConfigurator.activatePlaybackSession()
+            syncAudioNowPlayingInfoIfNeeded()
+            return
+        }
+        guard requestedAllowsPiP, !isPiPActive else {
             return
         }
         _ = activeEngine.startPictureInPictureIfPossible()
@@ -562,10 +589,27 @@ final class PlayerStore: PlaybackEngineDelegate {
 
     @discardableResult
     func transitionToPiPOnScreenExit() -> Bool {
-        #if !os(tvOS)
         guard currentRequest != nil, activeChannel != nil else {
             return false
         }
+        if isDetachedAudioActive {
+            attachRenderViewToPiPAnchor()
+            return true
+        }
+        if canContinueAudioOnScreenExit {
+            pipStartupTask?.cancel()
+            pipStartupTask = nil
+            isStartingPiP = false
+            shouldRestoreWhenPiPStarts = false
+            isFullscreen = false
+            isExitingFullscreen = false
+            isTransitioningFullscreen = false
+            isDetachedAudioActive = true
+            attachRenderViewToPiPAnchor()
+            syncAudioNowPlayingInfoIfNeeded()
+            return true
+        }
+        #if !os(tvOS)
         if isPiPActive || isStartingPiP {
             attachRenderViewToPiPAnchor()
             return true
@@ -589,7 +633,7 @@ final class PlayerStore: PlaybackEngineDelegate {
                     guard self.isStartingPiP else { return }
                     self.isStartingPiP = false
                     self.shouldRestoreWhenPiPStarts = false
-                    if !self.isPiPActive && self.visibleVideoSurfaceCount == 0 && !self.isFullscreen && !self.isTransitioningFullscreen {
+                    if !self.isPiPActive && self.visibleVideoSurfaceCount == 0 && !self.isFullscreen && !self.isTransitioningFullscreen && !self.isDetachedAudioActive {
                         self.stop()
                     }
                 }
@@ -602,6 +646,14 @@ final class PlayerStore: PlaybackEngineDelegate {
         stop()
         return false
         #endif
+    }
+
+    func restoreFromDetachedAudio() {
+        guard isDetachedAudioActive else { return }
+        isDetachedAudioActive = false
+        if currentRequest != nil {
+            activeEngine.prepareForSurfaceTransition()
+        }
     }
 
     func restoreFromPiPToInline() {
@@ -660,6 +712,7 @@ final class PlayerStore: PlaybackEngineDelegate {
                 }
             }
         }
+        syncAudioNowPlayingInfoIfNeeded()
     }
 
     func engineDidUpdateTelemetry(_ telemetry: StreamTelemetry) {
@@ -672,6 +725,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         if self.telemetry != telemetry {
             self.telemetry = telemetry
         }
+        syncAudioNowPlayingInfoIfNeeded()
     }
 
     func engineDidUpdateAudioTracks(_ tracks: [AudioTrackOption]) {
@@ -702,7 +756,7 @@ final class PlayerStore: PlaybackEngineDelegate {
                 activeEngine.handleRenderSurfaceAttached()
                 return
             }
-            if visibleVideoSurfaceCount == 0 && !isFullscreen && !isTransitioningFullscreen {
+            if visibleVideoSurfaceCount == 0 && !isFullscreen && !isTransitioningFullscreen && !isDetachedAudioActive {
                 stop()
             }
         }
@@ -845,9 +899,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         consecutiveAudioOnlyTelemetryCount = 0
         errorMessage = nil
         playbackState = .connecting
-        #if !os(tvOS)
         clearPiPAnchorIfNeeded()
-        #endif
 
         let previousTask = zapTask
         zapTask = Task { @MainActor [weak self] in
@@ -870,6 +922,9 @@ final class PlayerStore: PlaybackEngineDelegate {
             vlcEngine.isMuted = self.isMuted
             vlcEngine.isAspectFill = self.isAspectFill
             self.activeEngine = vlcEngine
+            if self.isDetachedAudioActive && self.visibleVideoSurfaceCount == 0 {
+                self.attachRenderViewToPiPAnchor()
+            }
             self.currentRequest = fallbackRequest
             self.currentServerID = server.id
             await vlcEngine.load(fallbackRequest)
@@ -1004,6 +1059,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         healthTracker.recordFailure(channelID: request.channelID, reason: message)
         errorMessage = message
         playbackState = .failed(message, kind: kind)
+        syncAudioNowPlayingInfoIfNeeded()
 
         let previousTask = zapTask
         zapTask = Task { @MainActor [weak self] in
@@ -1011,5 +1067,81 @@ final class PlayerStore: PlaybackEngineDelegate {
             guard let self, self.zapGeneration == generation else { return }
             await self.activeEngine.stopAndTeardown()
         }
+    }
+
+    private func syncAudioNowPlayingInfoIfNeeded() {
+        guard isPlayingAudioOnly,
+              let active = activeChannel,
+              playbackState.isActiveSession else {
+            teardownAudioNowPlayingIfOwned()
+            return
+        }
+
+        configureAudioRemoteCommandsIfNeeded()
+        let artist = active.channel.categoryName.isEmpty
+            ? active.serverName
+            : "\(active.serverName) · \(active.channel.categoryName)"
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: active.channel.name,
+            MPMediaItemPropertyArtist: artist,
+            MPMediaItemPropertyAlbumTitle: active.serverName,
+            MPNowPlayingInfoPropertyIsLiveStream: true,
+            MPNowPlayingInfoPropertyPlaybackRate: playbackState == .playing ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
+        ]
+    }
+
+    private func configureAudioRemoteCommandsIfNeeded() {
+        guard !audioRemoteCommandsConfigured else { return }
+        audioRemoteCommandsConfigured = true
+        let center = MPRemoteCommandCenter.shared()
+
+        center.playCommand.isEnabled = true
+        let playTarget = center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.activeEngine.play()
+            }
+            return .success
+        }
+
+        center.pauseCommand.isEnabled = true
+        let pauseTarget = center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.activeEngine.pause()
+            }
+            return .success
+        }
+
+        center.togglePlayPauseCommand.isEnabled = true
+        let toggleTarget = center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.togglePlayPause()
+            }
+            return .success
+        }
+
+        center.nextTrackCommand.isEnabled = false
+        center.previousTrackCommand.isEnabled = false
+        center.skipForwardCommand.isEnabled = false
+        center.skipBackwardCommand.isEnabled = false
+        center.seekForwardCommand.isEnabled = false
+        center.seekBackwardCommand.isEnabled = false
+        center.changePlaybackPositionCommand.isEnabled = false
+
+        audioRemoteCommandTargets = [
+            (center.playCommand, playTarget),
+            (center.pauseCommand, pauseTarget),
+            (center.togglePlayPauseCommand, toggleTarget)
+        ]
+    }
+
+    private func teardownAudioNowPlayingIfOwned() {
+        guard audioRemoteCommandsConfigured else { return }
+        for (command, target) in audioRemoteCommandTargets {
+            command.removeTarget(target)
+        }
+        audioRemoteCommandTargets.removeAll()
+        audioRemoteCommandsConfigured = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 }

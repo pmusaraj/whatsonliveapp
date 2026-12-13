@@ -128,6 +128,9 @@ struct WatchEventView: View {
             if isCurrentEventOwningPlayback {
                 selectedChannel = playerStore.activeChannel
                 autoSelectTopChannelIfNeeded(startPlaybackIfNeeded: false)
+                if playerStore.isDetachedAudioActive {
+                    playerStore.restoreFromDetachedAudio()
+                }
                 #if !os(tvOS)
                 if playerStore.isPiPActive || playerStore.isStartingPiP {
                     playerStore.restoreFromPiPToInline()

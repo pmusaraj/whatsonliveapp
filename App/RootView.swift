@@ -15,6 +15,7 @@ struct RootView: View {
     @Environment(CloudSyncStore.self) private var cloudSyncStore
     @Environment(SportsGridStore.self) private var sportsGridStore
     @Environment(RadioGridStore.self) private var radioGridStore
+    @Environment(RadioPlaybackController.self) private var radioPlaybackController
     @Environment(PlayerStore.self) private var playerStore
 
     @Query(sort: \XtreamServer.createdAt) private var servers: [XtreamServer]
@@ -24,7 +25,44 @@ struct RootView: View {
     @State private var foregroundRefreshTask: Task<Void, Never>?
 
     private var isPlaybackActiveForAutoRefresh: Bool {
-        playerStore.playbackState.isActiveSession || playerStore.isPiPActive || playerStore.isFullscreen
+        playerStore.playbackState.isActiveSession
+            || playerStore.isPiPActive
+            || playerStore.isFullscreen
+            || radioPlaybackController.playbackState.isActiveSession
+    }
+
+    private var serversByID: [UUID: XtreamServer] {
+        Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
+    }
+
+    private var showsDetachedPlayerRadio: Bool {
+        playerStore.isDetachedAudioActive
+            && playerStore.activeChannel != nil
+            && playerStore.playbackState != .idle
+            && !playerStore.isFullscreen
+            && !playerStore.isTransitioningFullscreen
+    }
+
+    private var showsCarPlayRadio: Bool {
+        #if os(iOS)
+        !showsDetachedPlayerRadio
+            && radioPlaybackController.activeStation != nil
+            && radioPlaybackController.playbackState != .idle
+        #else
+        false
+        #endif
+    }
+
+    private var showsPersistentRadioBar: Bool {
+        showsDetachedPlayerRadio || showsCarPlayRadio
+    }
+
+    private var supportsMuteButtonOnRadioBar: Bool {
+        #if os(tvOS)
+        false
+        #else
+        isRegularWidth
+        #endif
     }
     #if !os(tvOS)
     @State private var navigationPath = NavigationPath()
@@ -45,10 +83,6 @@ struct RootView: View {
             return true
         }
         return false
-    }
-
-    private var serversByID: [UUID: XtreamServer] {
-        Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
     }
     #endif
 
@@ -137,45 +171,67 @@ struct RootView: View {
         #if os(tvOS)
         @Bindable var bindableAppStore = appStore
 
-        TabView(selection: $bindableAppStore.selectedTab) {
-            Tab(value: AppTab.live) {
-                SportsGridView()
-            } label: {
-                Text("Live")
-            }
+        ZStack(alignment: .bottomTrailing) {
+            PiPAnchorContainerView(playerStore: playerStore)
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
 
-            Tab(value: AppTab.recent) {
-                RecentGuideView()
-            } label: {
-                Text("Recent")
-            }
+            TabView(selection: $bindableAppStore.selectedTab) {
+                Tab(value: AppTab.live) {
+                    SportsGridView()
+                } label: {
+                    Text("Live")
+                }
 
-            Tab(value: AppTab.favorites) {
-                FavoritesGuideView()
-            } label: {
-                Text("Favorites")
-            }
+                Tab(value: AppTab.recent) {
+                    RecentGuideView()
+                } label: {
+                    Text("Recent")
+                }
 
-            Tab(value: AppTab.channels) {
-                ChannelsBrowserView()
-            } label: {
-                Text("Channels")
-            }
+                Tab(value: AppTab.favorites) {
+                    FavoritesGuideView()
+                } label: {
+                    Text("Favorites")
+                }
 
-            Tab(value: AppTab.settings) {
-                SettingsView()
-            } label: {
-                Text("Settings")
-            }
+                Tab(value: AppTab.channels) {
+                    ChannelsBrowserView()
+                } label: {
+                    Text("Channels")
+                }
 
-            Tab(value: AppTab.search, role: .search) {
-                TVSearchView()
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .accessibilityLabel("Search")
+                Tab(value: AppTab.settings) {
+                    SettingsView()
+                } label: {
+                    Text("Settings")
+                }
+
+                Tab(value: AppTab.search, role: .search) {
+                    TVSearchView()
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .accessibilityLabel("Search")
+                }
+            }
+            .tint(Theme.accentBlue)
+
+            if showsPersistentRadioBar {
+                persistentRadioBarOverlay
+                    .frame(maxWidth: 560)
+                    .padding(.horizontal, 48)
+                    .padding(.bottom, 32)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .tint(Theme.accentBlue)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: showsPersistentRadioBar)
+        .onPlayPauseCommand {
+            if showsDetachedPlayerRadio {
+                playerStore.togglePlayPause()
+            }
+        }
         #else
         ZStack {
             PiPAnchorContainerView(playerStore: playerStore)
@@ -199,11 +255,17 @@ struct RootView: View {
                 }
 
                 GeometryReader { outerProxy in
-                    let bottomClearance: CGFloat = isRegularWidth
+                    let baseBottomClearance: CGFloat = isRegularWidth
                         ? 0
                         : FloatingLiquidGlassTabBar.compactBottomClearance(
                             safeAreaBottom: outerProxy.safeAreaInsets.bottom
                         )
+                    let persistentBarClearance: CGFloat = showsPersistentRadioBar
+                        ? (isRegularWidth
+                            ? PersistentRadioPlayerBar.regularClearanceHeight
+                            : PersistentRadioPlayerBar.compactClearanceHeight)
+                        : 0
+                    let bottomClearance = baseBottomClearance + persistentBarClearance
 
                     ZStack(alignment: .bottom) {
                         GeometryReader { pagerProxy in
@@ -340,10 +402,117 @@ struct RootView: View {
         }
         .tint(Theme.accentBlue)
         }
+        .overlay(alignment: .bottom) {
+            if showsPersistentRadioBar {
+                persistentRadioBarOverlay
+                    .frame(maxWidth: isRegularWidth ? 520 : .infinity)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, radioBarBottomPadding)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: showsPersistentRadioBar)
+        #endif
+    }
+
+    @ViewBuilder
+    private var persistentRadioBarOverlay: some View {
+        if showsDetachedPlayerRadio, let active = playerStore.activeChannel {
+            let subtitle = active.channel.categoryName.isEmpty
+                ? active.serverName
+                : "\(active.serverName) · \(active.channel.categoryName)"
+            PersistentRadioPlayerBar(
+                title: active.channel.name,
+                subtitle: subtitle,
+                playbackState: playerStore.playbackState,
+                isMuted: playerStore.isMuted,
+                showsMuteButton: supportsMuteButtonOnRadioBar,
+                onOpenSource: openDetachedRadioSource,
+                onTogglePlayPause: playerStore.togglePlayPause,
+                onToggleMute: playerStore.toggleMute,
+                onRetry: retryDetachedRadio,
+                onStop: { playerStore.stop() }
+            )
+        } else if showsCarPlayRadio, let station = radioPlaybackController.activeStation {
+            let context = radioPlaybackController.activeContextTitle?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let subtitle = (context?.isEmpty == false)
+                ? "CarPlay · \(context!)"
+                : "CarPlay · \(station.station.showName)"
+            PersistentRadioPlayerBar(
+                title: station.station.name,
+                subtitle: subtitle,
+                playbackState: radioPlaybackController.playbackState,
+                showsMuteButton: false,
+                onOpenSource: nil,
+                onTogglePlayPause: radioPlaybackController.togglePlayPause,
+                onToggleMute: nil,
+                onRetry: nil,
+                onStop: { radioPlaybackController.stop() }
+            )
+        }
+    }
+
+    private func retryDetachedRadio() {
+        playerStore.retryCurrentChannel(
+            serversByID: serversByID.mapValues { $0.toSummary() },
+            engineType: appStore.preferredEngine,
+            autoDeinterlace: appStore.hardwareDeinterlace,
+            allowsPiP: appStore.backgroundPiPEnabled
+        )
+    }
+
+    private func openDetachedRadioSource() {
+        #if !os(tvOS)
+        guard let destination = playerStore.restoreDestination else { return }
+        switch destination {
+        case .event(let event):
+            var path = NavigationPath()
+            path.append(event)
+            navigationPath = path
+            playerStore.restoreFromDetachedAudio()
+        case .channel(let channelID):
+            var path = NavigationPath()
+            path.append(WatchChannelRoute(channelID: channelID))
+            navigationPath = path
+            playerStore.restoreFromDetachedAudio()
+        case .channels:
+            navigationPath = NavigationPath()
+            selectTab(.channels)
+            playerStore.restoreFromDetachedAudio()
+        case .favorites:
+            navigationPath = NavigationPath()
+            selectTab(.favorites)
+            playerStore.restoreFromDetachedAudio()
+        case .recent:
+            navigationPath = NavigationPath()
+            selectTab(.recent)
+            playerStore.restoreFromDetachedAudio()
+        }
+        #else
+        guard let destination = playerStore.restoreDestination else { return }
+        switch destination {
+        case .channels:
+            appStore.selectedTab = .channels
+        case .favorites:
+            appStore.selectedTab = .favorites
+        case .recent:
+            appStore.selectedTab = .recent
+        case .event, .channel:
+            appStore.selectedTab = .live
+        }
         #endif
     }
 
     #if !os(tvOS)
+    private var radioBarBottomPadding: CGFloat {
+        if !isRegularWidth && navigationPath.isEmpty {
+            return FloatingLiquidGlassTabBar.compactBarHeight
+                + FloatingLiquidGlassTabBar.compactBottomPadding
+                + 8
+        }
+        return 12
+    }
     private func selectTab(_ tab: AppTab) {
         appStore.selectedTab = tab
         if scrolledTab != tab {

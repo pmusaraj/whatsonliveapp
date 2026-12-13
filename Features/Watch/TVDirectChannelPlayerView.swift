@@ -46,17 +46,27 @@ struct TVDirectChannelPlayerView: View {
                 return
             }
             playerStore.isFullscreen = true
-            selectChannel(session.initialChannel)
+            if playerStore.hasActiveSession(forChannelID: session.initialChannel.channel.id) {
+                playerStore.restoreFromDetachedAudio()
+            } else {
+                selectChannel(session.initialChannel)
+            }
         }
         .onDisappear {
-            if playerStore.playbackState != .idle || playerStore.isFullscreen {
+            if playerStore.canContinueAudioOnScreenExit {
+                _ = playerStore.transitionToPiPOnScreenExit()
+            } else if !playerStore.isDetachedAudioActive && (playerStore.playbackState != .idle || playerStore.isFullscreen) {
                 playerStore.stop()
             }
         }
     }
 
     private func closePlayer() {
-        playerStore.stop()
+        if playerStore.canContinueAudioOnScreenExit {
+            _ = playerStore.transitionToPiPOnScreenExit()
+        } else {
+            playerStore.stop()
+        }
         onDismiss()
     }
 

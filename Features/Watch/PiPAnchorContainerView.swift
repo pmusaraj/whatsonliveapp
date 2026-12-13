@@ -1,7 +1,6 @@
-#if !os(tvOS)
 import SwiftUI
 
-/// Keeps the active video render view attached to the key window while navigating away in PiP.
+/// Keeps the active video render view attached to the key window while navigating away in PiP or detached audio.
 struct PiPAnchorContainerView: UIViewRepresentable {
     let playerStore: PlayerStore
 
@@ -35,4 +34,3 @@ struct PiPAnchorContainerView: UIViewRepresentable {
         uiView.detachHost()
     }
 }
-#endif
