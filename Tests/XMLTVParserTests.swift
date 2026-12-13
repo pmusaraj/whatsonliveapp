@@ -71,6 +71,39 @@ struct XMLTVParserTests {
         #expect(parsedFromFile.first?.title == "Premier League Live")
     }
 
+    @Test("Fast ASCII XMLTV date parser handles offsets, leap days, UTC fallback, and invalid strings")
+    func parsesASCIIXMLTVDatesAccurately() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+
+        #expect(
+            XMLTVParserDelegate.parseASCIIXMLTVDate("20261128180000 +0000")
+                == calendar.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 18, minute: 0, second: 0))
+        )
+        #expect(
+            XMLTVParserDelegate.parseASCIIXMLTVDate("  20261128180000+0200  ")
+                == calendar.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 16, minute: 0, second: 0))
+        )
+        #expect(
+            XMLTVParserDelegate.parseASCIIXMLTVDate("20261128180000 -0500")
+                == calendar.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 23, minute: 0, second: 0))
+        )
+        #expect(
+            XMLTVParserDelegate.parseASCIIXMLTVDate("20261128180000")
+                == calendar.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 18, minute: 0, second: 0))
+        )
+        #expect(
+            XMLTVParserDelegate.parseASCIIXMLTVDate("20240229120000 +0000")
+                == calendar.date(from: DateComponents(year: 2024, month: 2, day: 29, hour: 12, minute: 0, second: 0))
+        )
+
+        #expect(XMLTVParserDelegate.parseASCIIXMLTVDate("20230229120000 +0000") == nil)
+        #expect(XMLTVParserDelegate.parseASCIIXMLTVDate("20261301120000 +0000") == nil)
+        #expect(XMLTVParserDelegate.parseASCIIXMLTVDate("20261128180000 +9900") == nil)
+        #expect(XMLTVParserDelegate.parseASCIIXMLTVDate("not-a-date") == nil)
+        #expect(XMLTVParserDelegate.parseASCIIXMLTVDate("20261128180000 extra") == nil)
+    }
+
     private func gzipCompress(_ input: Data) throws -> Data {
         var stream = z_stream()
         let initStatus = deflateInit2_(

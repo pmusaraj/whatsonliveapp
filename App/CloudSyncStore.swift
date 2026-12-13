@@ -528,9 +528,13 @@ final class CloudSyncStore {
         }
         snapshot.servers = serverPayloads
 
-        let allCategories = (try? modelContext.fetch(FetchDescriptor<LiveCategory>())) ?? []
+        let enabledCategories = (try? modelContext.fetch(
+            FetchDescriptor<LiveCategory>(
+                predicate: #Predicate { $0.isEnabled == true }
+            )
+        )) ?? []
         var categoriesByServer: [UUID: [String]] = [:]
-        for category in allCategories where category.isEnabled {
+        for category in enabledCategories {
             categoriesByServer[category.serverID, default: []].append(category.categoryID)
         }
         for server in activeServers {
@@ -543,9 +547,13 @@ final class CloudSyncStore {
             )
         }
 
-        let allChannels = (try? modelContext.fetch(FetchDescriptor<LiveChannel>())) ?? []
+        let favoriteChannels = (try? modelContext.fetch(
+            FetchDescriptor<LiveChannel>(
+                predicate: #Predicate { $0.isFavorite == true }
+            )
+        )) ?? []
         var favoritesByServer: [UUID: [Int]] = [:]
-        for channel in allChannels where channel.isFavorite {
+        for channel in favoriteChannels {
             favoritesByServer[channel.serverID, default: []].append(channel.streamID)
         }
         for server in activeServers {

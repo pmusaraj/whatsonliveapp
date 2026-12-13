@@ -1,5 +1,16 @@
 #if !os(tvOS)
+import Observation
 import SwiftUI
+
+@Observable
+@MainActor
+final class PagerScrollState {
+    var progress: Double
+
+    init(progress: Double = 0) {
+        self.progress = progress
+    }
+}
 
 struct FloatingLiquidGlassTabBar: View {
     static let compactBarHeight: CGFloat = 62
@@ -12,12 +23,12 @@ struct FloatingLiquidGlassTabBar: View {
 
     let tabs: [AppTab]
     let selectedTab: AppTab
-    let scrollProgress: Double
+    let scrollState: PagerScrollState
     let isCompact: Bool
     let onSelect: (AppTab) -> Void
 
     private var clampedProgress: Double {
-        min(max(scrollProgress, 0), Double(max(tabs.count - 1, 0)))
+        min(max(scrollState.progress, 0), Double(max(tabs.count - 1, 0)))
     }
 
     private var highlightedIndex: Int {

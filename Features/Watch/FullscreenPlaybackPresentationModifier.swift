@@ -19,7 +19,7 @@ struct FullscreenPlaybackPresentationModifier: ViewModifier {
         #else
         baseContent(content)
             .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-                if !controller.isFullscreenPresented {
+                if ownsActivePlayback && !controller.isFullscreenPresented {
                     controller.handleDeviceOrientationChange(playerStore: playerStore)
                 }
             }

@@ -3,11 +3,13 @@ import Foundation
 final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
     private let serverID: UUID
     private let shouldFilterByChannelID: Bool
+    private let hasChannelTargets: Bool
     private var effectiveAllowedChannelIDs: Set<String>
     private let targetsByExactEPGID: [String: [XMLTVChannelTarget]]
     private let targetsByAliasEPGID: [String: [XMLTVChannelTarget]]
     private let targetsByCanonicalID: [String: [XMLTVChannelTarget]]
     private let targetsByToken: [String: [XMLTVChannelTarget]]
+    private let targetProfilesByID: [String: FuzzyChannelMatcher.TokenProfile]
     private let windowStart: Date
     private let windowEnd: Date
     private let offsetSeconds: TimeInterval
@@ -51,6 +53,7 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
     ) {
         self.serverID = serverID
         self.shouldFilterByChannelID = !allowedChannelIDs.isEmpty || !channelTargets.isEmpty
+        self.hasChannelTargets = !channelTargets.isEmpty
 
         var effectiveAllowed = Set(
             allowedChannelIDs
@@ -61,6 +64,7 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
         var aliasMap: [String: [XMLTVChannelTarget]] = [:]
         var canonMap: [String: [XMLTVChannelTarget]] = [:]
         var tokenMap: [String: [XMLTVChannelTarget]] = [:]
+        var profileMap: [String: FuzzyChannelMatcher.TokenProfile] = [:]
 
         for target in channelTargets {
             let exact = HeyWhatsOnClient.stripProviderPrefix(from: target.strippedEPGID)
@@ -85,13 +89,11 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
                 canonMap[canon, default: []].append(target)
             }
 
-            let lookupKey = NetworkAliasRegistry.canonicalLookupKey(target.normalizedName)
-            let tokens = Set(
-                FuzzyChannelMatcher.normalizedTokens(from: lookupKey)
-                    .filter { !$0.allSatisfy(\.isNumber) && $0.count >= 3 }
-            )
-            for token in tokens {
-                tokenMap[token, default: []].append(target)
+            if let profile = FuzzyChannelMatcher.TokenProfile(rawName: target.normalizedName) {
+                profileMap[target.channelID] = profile
+                for token in profile.indexableTokens {
+                    tokenMap[token, default: []].append(target)
+                }
             }
         }
 
@@ -100,6 +102,7 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
         self.targetsByAliasEPGID = aliasMap
         self.targetsByCanonicalID = canonMap
         self.targetsByToken = tokenMap
+        self.targetProfilesByID = profileMap
         self.windowStart = windowStart
         self.windowEnd = windowEnd
         self.offsetSeconds = TimeInterval(offsetMinutes * 60)
@@ -131,6 +134,7 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
     ) {
         if elementName == "channel" {
             resetChannelDefinitionState()
+            guard hasChannelTargets else { return }
             if let rawID = attributeDict["id"]?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
                 activeChannelDefRawID = rawID
             }
@@ -213,7 +217,7 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
             capturingElement = nil
             currentBuffer = ""
         } else if elementName == "channel" {
-            if let rawID = activeChannelDefRawID {
+            if hasChannelTargets, let rawID = activeChannelDefRawID {
                 matchChannelDefinition(rawID: rawID, displayNames: activeChannelDisplayNames)
             }
             resetChannelDefinitionState()
@@ -272,6 +276,7 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
     }
 
     private func matchChannelDefinition(rawID: String, displayNames: [String]) {
+        guard hasChannelTargets else { return }
         let strippedID = HeyWhatsOnClient.stripProviderPrefix(from: rawID)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -288,7 +293,10 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
             }
         }
 
-        guard !displayNames.isEmpty else { return }
+        guard !displayNames.isEmpty,
+              !targetsByCanonicalID.isEmpty || !targetsByToken.isEmpty else {
+            return
+        }
         let xmlRegion = Self.inferRegion(fromXMLTVChannelID: rawID)
 
         for displayName in displayNames {
@@ -309,14 +317,14 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
                 }
             }
 
-            let lookupKey = NetworkAliasRegistry.canonicalLookupKey(normalized.cleanedName)
-            let substantiveTokens = FuzzyChannelMatcher.normalizedTokens(from: lookupKey)
-                .filter { !$0.allSatisfy(\.isNumber) && $0.count >= 3 }
-            guard !substantiveTokens.isEmpty else { continue }
+            guard let displayProfile = FuzzyChannelMatcher.TokenProfile(rawName: normalized.cleanedName),
+                  !displayProfile.indexableTokens.isEmpty else {
+                continue
+            }
 
             var seenTargets = Set<String>()
             var candidates: [XMLTVChannelTarget] = []
-            for token in substantiveTokens {
+            for token in displayProfile.indexableTokens {
                 for target in targetsByToken[token] ?? [] where seenTargets.insert(target.channelID).inserted {
                     candidates.append(target)
                 }
@@ -326,11 +334,12 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
                 if let existing = bestMatchByTargetID[target.channelID], existing.priority >= 700 {
                     continue
                 }
+                guard let targetProfile = targetProfilesByID[target.channelID] else { continue }
                 let comparisonTargetRegion = effectiveXMLRegion == .other ? target.region : effectiveXMLRegion
                 guard let fuzzyScore = FuzzyChannelMatcher.score(
-                    channelName: target.normalizedName,
+                    channel: targetProfile,
                     channelRegion: target.region,
-                    againstTargetName: normalized.cleanedName,
+                    against: displayProfile,
                     targetRegion: comparisonTargetRegion
                 ) else {
                     continue
@@ -361,6 +370,10 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
     }
 
     private func parseXMLTVDate(_ raw: String) -> Date? {
+        if let fastDate = Self.parseASCIIXMLTVDate(raw) {
+            return offsetSeconds == 0 ? fastDate : fastDate.addingTimeInterval(offsetSeconds)
+        }
+
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -376,5 +389,114 @@ final class XMLTVParserDelegate: NSObject, XMLParserDelegate {
 
         guard let parsed else { return nil }
         return offsetSeconds == 0 ? parsed : parsed.addingTimeInterval(offsetSeconds)
+    }
+
+    static func parseASCIIXMLTVDate(_ raw: String) -> Date? {
+        let utf8 = raw.utf8
+        var start = utf8.startIndex
+        var end = utf8.endIndex
+        while start < end && isASCIIWhitespace(utf8[start]) {
+            start = utf8.index(after: start)
+        }
+        while end > start {
+            let prev = utf8.index(before: end)
+            if isASCIIWhitespace(utf8[prev]) {
+                end = prev
+            } else {
+                break
+            }
+        }
+
+        var cursor = start
+        guard let year = parseASCIIDigits(utf8, cursor: &cursor, end: end, count: 4),
+              let month = parseASCIIDigits(utf8, cursor: &cursor, end: end, count: 2),
+              let day = parseASCIIDigits(utf8, cursor: &cursor, end: end, count: 2),
+              let hour = parseASCIIDigits(utf8, cursor: &cursor, end: end, count: 2),
+              let minute = parseASCIIDigits(utf8, cursor: &cursor, end: end, count: 2),
+              let second = parseASCIIDigits(utf8, cursor: &cursor, end: end, count: 2) else {
+            return nil
+        }
+
+        guard (1970...2200).contains(year),
+              (1...12).contains(month),
+              day >= 1 && day <= daysInMonth(year: year, month: month),
+              (0...23).contains(hour),
+              (0...59).contains(minute),
+              (0...59).contains(second) else {
+            return nil
+        }
+
+        while cursor < end && isASCIIWhitespace(utf8[cursor]) {
+            cursor = utf8.index(after: cursor)
+        }
+
+        var tzOffsetSeconds = 0
+        if cursor < end {
+            let signByte = utf8[cursor]
+            let tzSign: Int
+            if signByte == 43 { // '+'
+                tzSign = 1
+            } else if signByte == 45 { // '-'
+                tzSign = -1
+            } else {
+                return nil
+            }
+            cursor = utf8.index(after: cursor)
+            guard let tzHour = parseASCIIDigits(utf8, cursor: &cursor, end: end, count: 2),
+                  let tzMinute = parseASCIIDigits(utf8, cursor: &cursor, end: end, count: 2),
+                  cursor == end,
+                  (0...23).contains(tzHour),
+                  (0...59).contains(tzMinute) else {
+                return nil
+            }
+            tzOffsetSeconds = tzSign * (tzHour * 3600 + tzMinute * 60)
+        }
+
+        let days = daysFromCivil(year: year, month: month, day: day)
+        let utcSeconds = days * 86_400 + hour * 3600 + minute * 60 + second - tzOffsetSeconds
+        return Date(timeIntervalSince1970: TimeInterval(utcSeconds))
+    }
+
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 32 || byte == 9 || byte == 10 || byte == 13
+    }
+
+    private static func parseASCIIDigits(
+        _ utf8: String.UTF8View,
+        cursor: inout String.UTF8View.Index,
+        end: String.UTF8View.Index,
+        count: Int
+    ) -> Int? {
+        var value = 0
+        for _ in 0..<count {
+            guard cursor < end else { return nil }
+            let byte = utf8[cursor]
+            guard byte >= 48 && byte <= 57 else { return nil }
+            value = value * 10 + Int(byte - 48)
+            cursor = utf8.index(after: cursor)
+        }
+        return value
+    }
+
+    private static func isLeapYear(_ year: Int) -> Bool {
+        (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    }
+
+    private static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: 31
+        case 4, 6, 9, 11: 30
+        case 2: isLeapYear(year) ? 29 : 28
+        default: 0
+        }
+    }
+
+    private static func daysFromCivil(year y: Int, month m: Int, day d: Int) -> Int {
+        let year = y - (m <= 2 ? 1 : 0)
+        let era = (year >= 0 ? year : year - 399) / 400
+        let yoe = year - era * 400
+        let doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
     }
 }

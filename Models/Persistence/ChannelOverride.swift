@@ -3,6 +3,8 @@ import SwiftData
 
 @Model
 final class ChannelOverride {
+    #Index<ChannelOverride>([\.serverID])
+
     @Attribute(.unique) var id: String
     var serverID: UUID
     var streamID: Int

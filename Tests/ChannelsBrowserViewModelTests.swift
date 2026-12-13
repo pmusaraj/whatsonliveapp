@@ -243,4 +243,38 @@ struct ChannelsBrowserViewModelTests {
         #expect(multiViewModel.categoryOptions.map(\.displayName) == ["Sports (Alpha TV)", "News", "Sports (Beta IPTV)"])
         #expect(multiViewModel.playbackContextTitle == "All Channels (4)")
     }
+
+    @Test("Looks up items by ID and updates favorites across paged slices")
+    func lookupAndFavoriteUpdateAcrossPages() {
+        let serverID = UUID()
+        let sportsKey = "\(serverID.uuidString):1"
+        let items = (1...120).map { index in
+            makeItem(serverID: serverID, index: index, categoryID: "1", categoryName: "Sports")
+        }
+
+        let viewModel = ChannelsBrowserViewModel(pageSize: 50)
+        viewModel.configure(
+            items: items,
+            categories: [(id: sportsKey, serverID: serverID, name: "Sports", isAdult: false)],
+            serverNamesByID: [serverID: "Main IPTV"],
+            showAdultContent: false
+        )
+
+        #expect(viewModel.item(for: items[75].id)?.id == items[75].id)
+        #expect(viewModel.item(for: "missing:id") == nil)
+
+        // Toggle favorite before page 2 is displayed, then load page 2.
+        viewModel.applyFavorite(channelID: items[75].id, isFavorite: true)
+        #expect(viewModel.item(for: items[75].id)?.isFavorite == true)
+
+        viewModel.loadMoreIfNeeded(currentItemID: items[49].id)
+        #expect(viewModel.displayedItems.count == 100)
+        #expect(viewModel.displayedItems[75].isFavorite == true)
+
+        // Toggle favorite while displayed on page 2.
+        viewModel.applyFavorite(channelID: items[75].id, isFavorite: false)
+        #expect(viewModel.displayedItems[75].isFavorite == false)
+        #expect(viewModel.filteredItems[75].isFavorite == false)
+        #expect(viewModel.item(for: items[75].id)?.isFavorite == false)
+    }
 }

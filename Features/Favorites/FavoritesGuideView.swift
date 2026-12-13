@@ -21,6 +21,17 @@ struct FavoritesGuideView: View {
     @State private var playingChannelID: String?
     @State private var isInlineSurfaceSuppressed = false
     @State private var pipHandoffTask: Task<Void, Never>?
+    @State private var fullscreenController = FullscreenPresentationController()
+
+    private var activePlayingRow: FavoriteGuideRowData? {
+        guard let playingChannelID else { return nil }
+        return viewModel.rows.first(where: { $0.id == playingChannelID })
+    }
+
+    private var ownsInlinePlayback: Bool {
+        guard let activeRow = activePlayingRow else { return false }
+        return playerStore.restoreDestination == mode.restoreDestination(channelID: activeRow.channel.id)
+    }
     #endif
     @State private var inspectedChannel: LiveChannel?
     @State private var selectedProgram: GuideProgram?
@@ -37,8 +48,16 @@ struct FavoritesGuideView: View {
         Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
     }
 
+    private var isTabVisible: Bool {
+        #if os(tvOS)
+        true
+        #else
+        appStore.selectedTab == mode.tab
+        #endif
+    }
+
     private var reloadTrigger: String {
-        "\(serverStore.catalogRevision)|\(serverStore.epgRevision)|\(serverStore.favoritesRevision)|\(mode == .recent ? serverStore.recentRevision : 0)|\(servers.count)"
+        "\(isTabVisible)|\(serverStore.catalogRevision)|\(serverStore.epgRevision)|\(serverStore.favoritesRevision)|\(mode == .recent ? serverStore.recentRevision : 0)|\(sportsGridStore.matchRevision)|\(servers.count)"
     }
 
     private var activePlayingChannelID: String? {
@@ -113,21 +132,23 @@ struct FavoritesGuideView: View {
 
                     VStack(spacing: 0) {
                         #if !os(tvOS)
-                        if let playingID = playingChannelID,
-                           !isInlineSurfaceSuppressed,
-                           let activeRow = viewModel.rows.first(where: { $0.id == playingID }) {
+                        if let activeRow = activePlayingRow,
+                           !isInlineSurfaceSuppressed {
                             let liveTitle = activeRow.programs.first(where: { $0.isLive(at: now) })?.title
                             ChannelInlinePlayerBar(
                                 channel: activeRow.channel,
                                 subtitle: liveTitle,
                                 channels: viewModel.matchedChannels,
                                 isRegularWidth: usesRegularWidthMetrics,
-                                ownsActivePlayback: playerStore.restoreDestination == mode.restoreDestination(channelID: activeRow.channel.id),
+                                ownsActivePlayback: ownsInlinePlayback,
                                 onSelectChannel: selectMatchedChannel,
                                 onToggleFavorite: toggleFavoriteFromDrawer,
                                 onRetry: retryInlinePlayback,
                                 onNextChannel: playNextChannel,
                                 onClose: stopInlinePlayback,
+                                onEnterFullscreen: {
+                                    fullscreenController.enterFullscreen(playerStore: playerStore, isManual: true)
+                                },
                                 onOpenSettings: {
                                     appStore.selectedTab = .settings
                                 }
@@ -212,12 +233,8 @@ struct FavoritesGuideView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.canvasBackground)
             .task(id: reloadTrigger) {
+                guard isTabVisible else { return }
                 await reloadGuide(forceRefreshEPG: false)
-            }
-            .onChange(of: sportsGridStore.matchedChannelsByEventID) {
-                Task {
-                    await reloadGuide(forceRefreshEPG: false)
-                }
             }
             #if !os(tvOS)
             .onChange(of: appStore.selectedTab) { oldTab, newTab in
@@ -229,6 +246,17 @@ struct FavoritesGuideView: View {
             .onChange(of: playerStore.playbackState) {
                 syncInlineStateWithPlayerStore()
             }
+            .fullscreenPlaybackPresentation(
+                controller: fullscreenController,
+                ownsActivePlayback: ownsInlinePlayback,
+                channels: viewModel.matchedChannels,
+                eventTitle: activePlayingRow?.programs.first(where: { $0.isLive(at: .now) })?.title,
+                competitionLabel: activePlayingRow?.channel.name,
+                onSelectChannel: selectMatchedChannel,
+                onToggleFavorite: toggleFavoriteFromDrawer,
+                onRetry: retryInlinePlayback,
+                onNextChannel: playNextChannel
+            )
             #endif
             .sheet(item: $inspectedChannel) { channel in
                 ChannelInspectorSheet(

@@ -280,4 +280,211 @@ struct EventChannelMatcherTests {
         #expect(matched[0].channel.streamID == 201)
         #expect(matched[0].matchTier == .fuzzyNameMatch)
     }
+
+    @Test("Preserves Tier 4 compact-key matches for short or split tokens when indexed")
+    func tier4CompactKeyMatchesShortTokens() async throws {
+        let serverID = UUID()
+        let serversByID: [UUID: ServerSummary] = [
+            serverID: ServerSummary(
+                id: serverID,
+                name: "Primary",
+                colorToken: .blue,
+                preferredFormat: .ts,
+                baseURL: "https://example.com",
+                username: "u",
+                password: "p",
+                userAgent: ""
+            )
+        ]
+
+        let norm = ChannelNormalizer.normalize(name: "PT | Z 9 HD", categoryName: "Portugal")
+        #expect(norm.canonicalNetworkID == nil)
+
+        let shortChannel = LiveChannelSnapshot(
+            id: "\(serverID.uuidString):301",
+            serverID: serverID,
+            streamID: 301,
+            name: "PT | Z 9 HD",
+            normalizedName: norm.cleanedName,
+            canonicalNetworkID: norm.canonicalNetworkID,
+            region: norm.region,
+            resolutionTier: norm.resolutionTier,
+            fpsHint: norm.fpsHint,
+            isRaw: norm.isRaw,
+            isBackup: norm.isBackup,
+            isEventChannel: norm.isEventChannel,
+            categoryID: "1",
+            categoryName: "Portugal",
+            epgChannelID: "",
+            iconURL: "",
+            isFavorite: false
+        )
+
+        let now = Date.now
+        let event = SportsEvent(
+            id: "evt-compact",
+            title: "Porto vs Braga",
+            subtitle: nil,
+            description: nil,
+            sportType: "Football",
+            competition: "Liga Portugal",
+            startAt: now.addingTimeInterval(-300),
+            endAt: now.addingTimeInterval(3600),
+            broadcasts: [
+                EventBroadcast(
+                    id: "b-compact",
+                    country: "PT",
+                    region: .pt,
+                    channelID: "z9.pt",
+                    strippedChannelID: "z9.pt",
+                    channelName: "Z9",
+                    canonicalNetworkID: nil,
+                    sourceTitle: nil,
+                    startAt: now,
+                    endAt: now.addingTimeInterval(3600)
+                )
+            ]
+        )
+
+        let matcher = EventChannelMatcher()
+        let results = await matcher.match(
+            events: [event],
+            channels: [shortChannel],
+            serversByID: serversByID,
+            preferredRegions: BroadcastRegion.priorityRegions
+        )
+
+        let matched = try #require(results[event.id])
+        #expect(matched.count == 1)
+        #expect(matched[0].channel.streamID == 301)
+        #expect(matched[0].matchTier == .fuzzyNameMatch)
+    }
+
+    @Test("Normalizes and indexes 2,000 channels against 50 events accurately under 2 seconds")
+    func indexedMatcherScalesEfficiently() async throws {
+        let serverID = UUID()
+        let serversByID: [UUID: ServerSummary] = [
+            serverID: ServerSummary(
+                id: serverID,
+                name: "Large IPTV",
+                colorToken: .blue,
+                preferredFormat: .ts,
+                baseURL: "https://example.com",
+                username: "u",
+                password: "p",
+                userAgent: ""
+            )
+        ]
+
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        var channels: [LiveChannelSnapshot] = []
+        channels.reserveCapacity(2000)
+        for index in 0..<2000 {
+            let rawName: String
+            let category: String
+            let epgID: String
+            switch index {
+            case 42:
+                rawName = "UK | Sky Sports Premier League FHD 50fps"
+                category = "UK Sports"
+                epgID = "SkySportsPL.uk"
+            case 777:
+                rawName = "FR-SP: CANAL+ FOOT UHD"
+                category = "France Sports"
+                epgID = "CanalPlusFoot.fr"
+            case 1500:
+                rawName = "US | ESPN 2 HD"
+                category = "USA Sports"
+                epgID = "ESPN2.us"
+            default:
+                rawName = "EU | Sports Feed \(index) FHD"
+                category = "Europe General"
+                epgID = "feed\(index).eu"
+            }
+            let norm = ChannelNormalizer.normalize(name: rawName, categoryName: category)
+            channels.append(
+                LiveChannelSnapshot(
+                    id: "\(serverID.uuidString):\(index)",
+                    serverID: serverID,
+                    streamID: index,
+                    name: rawName,
+                    normalizedName: norm.cleanedName,
+                    canonicalNetworkID: norm.canonicalNetworkID,
+                    region: norm.region,
+                    resolutionTier: norm.resolutionTier,
+                    fpsHint: norm.fpsHint,
+                    isRaw: norm.isRaw,
+                    isBackup: norm.isBackup,
+                    isEventChannel: norm.isEventChannel,
+                    categoryID: "1",
+                    categoryName: category,
+                    epgChannelID: epgID,
+                    iconURL: "",
+                    isFavorite: false
+                )
+            )
+        }
+
+        let now = Date.now
+        let events: [SportsEvent] = (0..<50).map { idx in
+            let broadcasts: [EventBroadcast] = if idx % 2 == 0 {
+                [
+                    EventBroadcast(
+                        id: "b-\(idx)",
+                        country: "UK",
+                        region: .uk,
+                        channelID: "SkySportsPL.uk",
+                        strippedChannelID: "SkySportsPL.uk",
+                        channelName: "Sky Sports Premier League",
+                        canonicalNetworkID: "sky_sports_premier_league_uk",
+                        sourceTitle: nil,
+                        startAt: now,
+                        endAt: now.addingTimeInterval(7200)
+                    )
+                ]
+            } else {
+                [
+                    EventBroadcast(
+                        id: "b-\(idx)",
+                        country: "US",
+                        region: .us,
+                        channelID: "ESPN2.us",
+                        strippedChannelID: "ESPN2.us",
+                        channelName: "ESPN 2",
+                        canonicalNetworkID: "espn2_us",
+                        sourceTitle: nil,
+                        startAt: now,
+                        endAt: now.addingTimeInterval(7200)
+                    )
+                ]
+            }
+            return SportsEvent(
+                id: "evt-\(idx)",
+                title: "Team A\(idx) vs Team B\(idx)",
+                subtitle: nil,
+                description: nil,
+                sportType: "Football",
+                competition: "League",
+                startAt: now.addingTimeInterval(-300),
+                endAt: now.addingTimeInterval(7200),
+                broadcasts: broadcasts
+            )
+        }
+
+        let matcher = EventChannelMatcher()
+        let results = await matcher.match(
+            events: events,
+            channels: channels,
+            serversByID: serversByID,
+            preferredRegions: BroadcastRegion.priorityRegions
+        )
+        let elapsed = clock.now - start
+
+        #expect(elapsed < .seconds(2))
+        #expect(results.count == 50)
+        #expect(results["evt-0"]?.first?.channel.streamID == 42)
+        #expect(results["evt-1"]?.first?.channel.streamID == 1500)
+    }
 }

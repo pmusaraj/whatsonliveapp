@@ -77,9 +77,10 @@ actor XMLTVParser {
             }
         }
 
-        guard let parser = XMLParser(contentsOf: unpackedURL) else {
+        guard let inputStream = InputStream(url: unpackedURL) else {
             throw XtreamError.decodingFailed("xmltv file")
         }
+        let parser = XMLParser(stream: inputStream)
         return try runParser(
             parser,
             serverID: serverID,

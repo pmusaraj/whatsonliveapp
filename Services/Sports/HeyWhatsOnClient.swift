@@ -3,6 +3,7 @@ import Foundation
 actor HeyWhatsOnClient: SportsScheduleProvider {
     static let defaultFeedURL = URL(string: "https://heywhatson.tv/data/editors-picks.json")
     static let liveSportsFeedURL = URL(string: "https://heywhatson.tv/data/live-sports.json")
+    static let liveSoccerRadioFeedURL = URL(string: "https://heywhatson.tv/data/live-soccer-radio.json")
     static let defaultDataBaseURL = URL(string: "https://heywhatson.tv/data")
     static let stableEPGURLString = "https://heywhatson.tv/data/uhf/epg-stable.xml.gz"
     static let sportsEPGURLString = "https://heywhatson.tv/data/uhf/epg-sports.xml.gz"
@@ -22,9 +23,20 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
         "final", "semifinal"
     ]
 
+    static let defaultCacheTTL: TimeInterval = 12 * 3600
+
+    static var defaultCacheDirectory: URL? {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return nil
+        }
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("HeyWhatsOnFeedCache", isDirectory: true)
+    }
+
     private let session: URLSession
     private let feedURL: URL?
     private let liveSportsURL: URL?
+    private let liveSoccerRadioURL: URL?
     private let channelAliasesURL: URL?
     private let dataBaseURL: URL?
     private let decoder = JSONDecoder()
@@ -33,11 +45,14 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
     private var lastFetchedAt: Date?
     private var cachedLiveSportsResult: SportsFeedResult?
     private var lastLiveSportsFetchedAt: Date?
+    private var cachedLiveSoccerRadioResult: SoccerRadioFeedResult?
+    private var lastLiveSoccerRadioFetchedAt: Date?
     private var cachedAliases: [HeyWhatsOnChannelAliasDTO]?
     private var lastAliasesFetchedAt: Date?
     private var cachedPremiumByRegion: [BroadcastRegion: (fetchedAt: Date, events: [SportsEvent])] = [:]
     private var cachedChannelSchedulesByRegion: [BroadcastRegion: (fetchedAt: Date, schedules: [HeyWhatsOnChannelSchedule])] = [:]
-    private let cacheTTL: TimeInterval = 300
+    private let cacheTTL: TimeInterval
+    private let cacheDirectory: URL?
     private let channelSchedulesCacheTTL: TimeInterval = 900
     private let aliasesCacheTTL: TimeInterval = 86_400
 
@@ -45,14 +60,20 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
         session: URLSession = .shared,
         feedURL: URL? = HeyWhatsOnClient.defaultFeedURL,
         liveSportsURL: URL? = HeyWhatsOnClient.liveSportsFeedURL,
+        liveSoccerRadioURL: URL? = HeyWhatsOnClient.liveSoccerRadioFeedURL,
         channelAliasesURL: URL? = HeyWhatsOnClient.channelAliasesURL,
-        dataBaseURL: URL? = HeyWhatsOnClient.defaultDataBaseURL
+        dataBaseURL: URL? = HeyWhatsOnClient.defaultDataBaseURL,
+        cacheTTL: TimeInterval = HeyWhatsOnClient.defaultCacheTTL,
+        cacheDirectory: URL? = HeyWhatsOnClient.defaultCacheDirectory
     ) {
         self.session = session
         self.feedURL = feedURL
         self.liveSportsURL = liveSportsURL
+        self.liveSoccerRadioURL = liveSoccerRadioURL
         self.channelAliasesURL = channelAliasesURL
         self.dataBaseURL = dataBaseURL
+        self.cacheTTL = cacheTTL
+        self.cacheDirectory = cacheDirectory
     }
 
     static func countryFeedURL(
@@ -83,9 +104,19 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
             return cachedResult
         }
 
-        let result = try await fetchAndMapPicksFeed(from: feedURL, forceRefresh: forceRefresh, isEditorsPick: true)
+        if !forceRefresh,
+           let envelope = loadDiskCache(named: "editors-picks", maxAge: cacheTTL),
+           let decoded = try? decoder.decode(HeyWhatsOnPicksResponse.self, from: envelope.payload) {
+            let result = Self.mapResponse(decoded, isEditorsPick: true, fetchedAt: envelope.fetchedAt)
+            cachedResult = result
+            lastFetchedAt = envelope.fetchedAt
+            return result
+        }
+
+        let (data, result) = try await fetchAndMapPicksFeed(from: feedURL, forceRefresh: forceRefresh, isEditorsPick: true)
+        saveDiskCache(data, named: "editors-picks", fetchedAt: result.fetchedAt)
         cachedResult = result
-        lastFetchedAt = .now
+        lastFetchedAt = result.fetchedAt
         return result
     }
 
@@ -97,12 +128,59 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
             return cachedLiveSportsResult
         }
 
-        guard let result = try? await fetchAndMapPicksFeed(from: liveSportsURL, forceRefresh: forceRefresh, isEditorsPick: false) else {
+        if !forceRefresh,
+           let envelope = loadDiskCache(named: "live-sports", maxAge: cacheTTL),
+           let decoded = try? decoder.decode(HeyWhatsOnPicksResponse.self, from: envelope.payload) {
+            let result = Self.mapResponse(decoded, isEditorsPick: false, fetchedAt: envelope.fetchedAt)
+            cachedLiveSportsResult = result
+            lastLiveSportsFetchedAt = envelope.fetchedAt
+            return result
+        }
+
+        guard let (data, result) = try? await fetchAndMapPicksFeed(from: liveSportsURL, forceRefresh: forceRefresh, isEditorsPick: false) else {
             return nil
         }
+        saveDiskCache(data, named: "live-sports", fetchedAt: result.fetchedAt)
         cachedLiveSportsResult = result
-        lastLiveSportsFetchedAt = .now
+        lastLiveSportsFetchedAt = result.fetchedAt
         return result
+    }
+
+    func fetchLiveSoccerRadioFeed(forceRefresh: Bool = false) async -> SoccerRadioFeedResult? {
+        if !forceRefresh,
+           let cachedLiveSoccerRadioResult,
+           let lastLiveSoccerRadioFetchedAt,
+           Date.now.timeIntervalSince(lastLiveSoccerRadioFetchedAt) < cacheTTL {
+            return cachedLiveSoccerRadioResult
+        }
+
+        if !forceRefresh,
+           let envelope = loadDiskCache(named: "live-soccer-radio", maxAge: cacheTTL),
+           let decoded = try? decoder.decode(HeyWhatsOnSoccerRadioResponse.self, from: envelope.payload) {
+            let mapped = Self.mapSoccerRadioResponse(decoded, fetchedAt: envelope.fetchedAt)
+            cachedLiveSoccerRadioResult = mapped
+            lastLiveSoccerRadioFetchedAt = envelope.fetchedAt
+            return mapped
+        }
+
+        guard let liveSoccerRadioURL else { return nil }
+        var request = URLRequest(url: liveSoccerRadioURL)
+        request.timeoutInterval = 20
+        request.cachePolicy = forceRefresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+
+        guard let (data, response) = try? await session.data(for: request),
+              let httpResponse = response as? HTTPURLResponse,
+              (200 ... 299).contains(httpResponse.statusCode),
+              let decoded = try? decoder.decode(HeyWhatsOnSoccerRadioResponse.self, from: data) else {
+            return nil
+        }
+
+        let fetchedAt = Date.now
+        let mapped = Self.mapSoccerRadioResponse(decoded, fetchedAt: fetchedAt)
+        saveDiskCache(data, named: "live-soccer-radio", fetchedAt: fetchedAt)
+        cachedLiveSoccerRadioResult = mapped
+        lastLiveSoccerRadioFetchedAt = fetchedAt
+        return mapped
     }
 
     func fetchChannelAliases(forceRefresh: Bool = false) async -> [HeyWhatsOnChannelAliasDTO] {
@@ -111,6 +189,14 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
            let lastAliasesFetchedAt,
            Date.now.timeIntervalSince(lastAliasesFetchedAt) < aliasesCacheTTL {
             return cachedAliases
+        }
+
+        if !forceRefresh,
+           let envelope = loadDiskCache(named: "channel-aliases", maxAge: aliasesCacheTTL),
+           let decoded = try? decoder.decode(HeyWhatsOnChannelAliasesResponse.self, from: envelope.payload) {
+            cachedAliases = decoded.aliases
+            lastAliasesFetchedAt = envelope.fetchedAt
+            return decoded.aliases
         }
 
         guard let channelAliasesURL else { return [] }
@@ -125,16 +211,54 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
             return []
         }
 
+        let fetchedAt = Date.now
+        saveDiskCache(data, named: "channel-aliases", fetchedAt: fetchedAt)
         cachedAliases = decoded.aliases
-        lastAliasesFetchedAt = .now
+        lastAliasesFetchedAt = fetchedAt
         return decoded.aliases
+    }
+
+    private func diskCacheFileURL(named name: String) -> URL? {
+        cacheDirectory?.appendingPathComponent("\(name).json", isDirectory: false)
+    }
+
+    private func loadDiskCache(
+        named name: String,
+        maxAge: TimeInterval,
+        now: Date = .now
+    ) -> (payload: Data, fetchedAt: Date)? {
+        guard let url = diskCacheFileURL(named: name),
+              let resourceValues = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+              let fetchedAt = resourceValues.contentModificationDate else {
+            return nil
+        }
+        let age = now.timeIntervalSince(fetchedAt)
+        guard age >= 0 && age < maxAge,
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return (payload: data, fetchedAt: fetchedAt)
+    }
+
+    private func saveDiskCache(_ payload: Data, named name: String, fetchedAt: Date) {
+        guard let directory = cacheDirectory,
+              let url = diskCacheFileURL(named: name) else {
+            return
+        }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        do {
+            try payload.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.modificationDate: fetchedAt], ofItemAtPath: url.path)
+        } catch {
+            return
+        }
     }
 
     private func fetchAndMapPicksFeed(
         from url: URL?,
         forceRefresh: Bool,
         isEditorsPick: Bool
-    ) async throws -> SportsFeedResult {
+    ) async throws -> (Data, SportsFeedResult) {
         guard let url else {
             throw SportsFeedError.invalidEndpoint
         }
@@ -163,7 +287,7 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
             throw SportsFeedError.decodingFailed
         }
 
-        return Self.mapResponse(decoded, isEditorsPick: isEditorsPick)
+        return (data, Self.mapResponse(decoded, isEditorsPick: isEditorsPick, fetchedAt: .now))
     }
 
     func fetchPremiumSportsEvents(
@@ -450,10 +574,14 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
         return mapPremiumResponse(decoded, now: now)
     }
 
-    static func mapResponse(_ response: HeyWhatsOnPicksResponse, isEditorsPick: Bool = false) -> SportsFeedResult {
+    static func mapResponse(
+        _ response: HeyWhatsOnPicksResponse,
+        isEditorsPick: Bool = false,
+        fetchedAt: Date = .now
+    ) -> SportsFeedResult {
         let generatedAt = ISO8601DateParser.parse(response.generatedAt)
         let events = response.picks.compactMap { mapPick($0, isEditorsPick: isEditorsPick) }
-        return SportsFeedResult(generatedAt: generatedAt, events: events)
+        return SportsFeedResult(generatedAt: generatedAt, events: events, fetchedAt: fetchedAt)
     }
 
     static func mapPremiumResponse(
@@ -473,6 +601,8 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
                 categoryName: "",
                 hintRegion: region
             )
+            let channelIsPPV = PPVChannelClassifier.isPPVOrEventChannel(name: channel.name, categoryName: "")
+            let resolvedNetworkID = normalizedInfo.canonicalNetworkID ?? channel.canonicalNetworkId
 
             for program in programs {
                 guard let startAt = ISO8601DateParser.parse(program.startAt),
@@ -522,8 +652,7 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
                     resolvedTitle = program.title
                 }
 
-                let isPPV = program.isPPV ?? PPVChannelClassifier.isPPVOrEventChannel(name: channel.name, categoryName: "")
-                let resolvedNetworkID = normalizedInfo.canonicalNetworkID ?? channel.canonicalNetworkId
+                let isPPV = program.isPPV ?? channelIsPPV
                 let broadcast = EventBroadcast(
                     id: "prem:\(region.rawValue):\(strippedID):\(Int(startAt.timeIntervalSince1970))",
                     country: response.country,
@@ -638,6 +767,79 @@ actor HeyWhatsOnClient: SportsScheduleProvider {
             broadcasts: broadcasts,
             isPPV: isPPV,
             isEditorsPick: isEditorsPick
+        )
+    }
+
+    static func mapSoccerRadioResponse(
+        _ response: HeyWhatsOnSoccerRadioResponse,
+        fetchedAt: Date = .now
+    ) -> SoccerRadioFeedResult {
+        let generatedAt = ISO8601DateParser.parse(response.generatedAt)
+
+        let stations: [RadioStation] = (response.stations ?? []).compactMap { dto in
+            guard let language = BroadcastLanguage(languageCode: dto.language) else { return nil }
+            let mediaKind = RadioMediaKind(rawValue: dto.mediaKind) ?? .radioOnly
+            return RadioStation(
+                id: dto.stationId,
+                name: dto.name,
+                shortName: dto.shortName,
+                showName: dto.showName,
+                language: language,
+                country: dto.country,
+                mediaKind: mediaKind,
+                aliases: dto.aliases ?? [],
+                tvgIDs: dto.tvgIds ?? [],
+                competitions: dto.competitions ?? []
+            )
+        }
+
+        let multiplexes: [RadioMultiplexShow] = (response.activeMultiplexes ?? []).compactMap { dto in
+            guard let language = BroadcastLanguage(languageCode: dto.language),
+                  let startAt = ISO8601DateParser.parse(dto.startAt),
+                  let endAt = ISO8601DateParser.parse(dto.endAt) else {
+                return nil
+            }
+            let mediaKind = RadioMediaKind(rawValue: dto.mediaKind) ?? .radioOnly
+            return RadioMultiplexShow(
+                id: dto.id,
+                stationID: dto.stationId,
+                stationName: dto.stationName,
+                shortName: dto.shortName,
+                showName: dto.showName,
+                language: language,
+                country: dto.country,
+                mediaKind: mediaKind,
+                competitions: dto.competitions ?? [],
+                eventIDs: dto.eventIds ?? [],
+                eventCount: dto.eventCount,
+                summaryTitle: dto.summaryTitle,
+                startAt: startAt,
+                endAt: endAt
+            )
+        }
+
+        let events: [SoccerRadioEvent] = (response.events ?? []).compactMap { dto in
+            guard let startAt = ISO8601DateParser.parse(dto.startAt),
+                  let endAt = ISO8601DateParser.parse(dto.endAt) else {
+                return nil
+            }
+            return SoccerRadioEvent(
+                id: dto.id,
+                matchupKey: dto.matchupKey,
+                title: dto.title,
+                competition: dto.competition,
+                startAt: startAt,
+                endAt: endAt,
+                radioStationIDs: dto.radioStationIds
+            )
+        }
+
+        return SoccerRadioFeedResult(
+            generatedAt: generatedAt,
+            stations: stations,
+            multiplexes: multiplexes,
+            events: events,
+            fetchedAt: fetchedAt
         )
     }
 }

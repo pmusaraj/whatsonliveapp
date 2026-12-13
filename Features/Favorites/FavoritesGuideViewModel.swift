@@ -89,6 +89,13 @@ final class FavoritesGuideViewModel {
             )
         }
 
+        guard !channels.isEmpty else {
+            matchedChannels = []
+            rows = []
+            isRefreshingEPG = false
+            return
+        }
+
         let servers = (try? modelContext.fetch(FetchDescriptor<XtreamServer>())) ?? []
         let serversByID = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0.toSummary()) })
 
@@ -109,11 +116,37 @@ final class FavoritesGuideViewModel {
         let windowStart = GuideTimelineMetrics.floorToHalfHour(now)
         let windowEnd = windowStart.addingTimeInterval(16 * 1800)
 
-        let localDescriptor = FetchDescriptor<EPGProgram>(
-            predicate: #Predicate { $0.endAt > windowStart && $0.startAt < windowEnd },
-            sortBy: [SortDescriptor(\.startAt)]
-        )
-        let storedPrograms = (try? modelContext.fetch(localDescriptor)) ?? []
+        var candidateEPGIDSet = Set<String>()
+        for channel in channels {
+            for candidateID in ChannelScheduleMatcher.candidateEPGIDs(
+                epgChannelID: channel.epgChannelID,
+                resolvedEPGChannelID: channel.resolvedEPGChannelID,
+                normalizedName: channel.normalizedName,
+                region: channel.region
+            ) {
+                candidateEPGIDSet.insert(candidateID)
+            }
+        }
+        let candidateEPGIDs = Array(candidateEPGIDSet)
+
+        let storedPrograms: [EPGProgram]
+        if candidateEPGIDs.isEmpty {
+            storedPrograms = []
+        } else if candidateEPGIDs.count <= 400 {
+            let localDescriptor = FetchDescriptor<EPGProgram>(
+                predicate: #Predicate {
+                    candidateEPGIDs.contains($0.channelEPGID) && $0.endAt > windowStart && $0.startAt < windowEnd
+                },
+                sortBy: [SortDescriptor(\.startAt)]
+            )
+            storedPrograms = (try? modelContext.fetch(localDescriptor)) ?? []
+        } else {
+            let localDescriptor = FetchDescriptor<EPGProgram>(
+                predicate: #Predicate { $0.endAt > windowStart && $0.startAt < windowEnd },
+                sortBy: [SortDescriptor(\.startAt)]
+            )
+            storedPrograms = (try? modelContext.fetch(localDescriptor)) ?? []
+        }
         var localEPGByKey: [String: [EPGProgramSnapshot]] = [:]
         for program in storedPrograms {
             let key = "\(program.serverID.uuidString):\(program.channelEPGID)"

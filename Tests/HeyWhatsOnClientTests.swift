@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import WhatsOnLive
 
@@ -319,6 +320,89 @@ struct HeyWhatsOnClientTests {
         let aliases = await client.fetchChannelAliases(forceRefresh: true)
         #expect(aliases.count == 1)
         #expect(aliases[0].canonicalNetworkId == "custom_feed_us")
+    }
+
+    @Test("Stores raw JSON on disk cache and honors file modification date TTL and expiry")
+    func diskCacheStoresRawJSONAndHonorsModificationDateTTL() async throws {
+        let feedURL = try #require(URL(string: "https://mock.heywhatson.test/editors-picks.json"))
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("heywhatson-cache-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        let payload = """
+        {
+          "generatedAt": "2026-12-13T10:00:00Z",
+          "picks": [
+            {
+              "id": "disk-pick-1",
+              "title": "Arsenal vs Chelsea",
+              "sportType": "Football",
+              "competition": "Premier League",
+              "highlightType": "liveSport",
+              "isLive": true,
+              "startAt": "2026-12-13T10:00:00Z",
+              "endAt": "2026-12-13T12:00:00Z",
+              "channels": []
+            }
+          ]
+        }
+        """.data(using: .utf8) ?? Data()
+
+        let requestCount = OSAllocatedUnfairLock(initialState: 0)
+        IsolatedURLProtocol.handler = { request in
+            requestCount.withLock { $0 += 1 }
+            let url = try #require(request.url)
+            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (response, payload)
+        }
+        defer { IsolatedURLProtocol.handler = nil }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [IsolatedURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let client1 = HeyWhatsOnClient(
+            session: session,
+            feedURL: feedURL,
+            cacheTTL: 60,
+            cacheDirectory: cacheDir
+        )
+        let firstResult = try await client1.fetchSportsFeed(forceRefresh: false)
+        #expect(firstResult.events.map(\.id) == ["disk-pick-1"])
+        #expect(requestCount.withLock { $0 } == 1)
+
+        // Verify disk file is stored as raw JSON, not wrapped in a Base64 envelope.
+        let diskFile = cacheDir.appendingPathComponent("editors-picks.json")
+        let diskData = try Data(contentsOf: diskFile)
+        let decodedRaw = try JSONDecoder().decode(HeyWhatsOnPicksResponse.self, from: diskData)
+        #expect(decodedRaw.picks.first?.id == "disk-pick-1")
+
+        // A new client instance reads from disk cache without making an HTTP request.
+        let client2 = HeyWhatsOnClient(
+            session: session,
+            feedURL: feedURL,
+            cacheTTL: 60,
+            cacheDirectory: cacheDir
+        )
+        let cachedResult = try await client2.fetchSportsFeed(forceRefresh: false)
+        #expect(cachedResult.events.map(\.id) == ["disk-pick-1"])
+        #expect(requestCount.withLock { $0 } == 1)
+
+        // Backdating modificationDate past TTL triggers a fresh fetch.
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date.now.addingTimeInterval(-120)],
+            ofItemAtPath: diskFile.path
+        )
+        let client3 = HeyWhatsOnClient(
+            session: session,
+            feedURL: feedURL,
+            cacheTTL: 60,
+            cacheDirectory: cacheDir
+        )
+        let refreshedResult = try await client3.fetchSportsFeed(forceRefresh: false)
+        #expect(refreshedResult.events.map(\.id) == ["disk-pick-1"])
+        #expect(requestCount.withLock { $0 } == 2)
     }
 }
 

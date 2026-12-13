@@ -14,9 +14,8 @@ struct ChannelInlinePlayerBar: View {
     let onRetry: () -> Void
     let onNextChannel: () -> Void
     let onClose: () -> Void
+    let onEnterFullscreen: () -> Void
     let onOpenSettings: () -> Void
-
-    @State private var fullscreenController = FullscreenPresentationController()
 
     private var resolvedSubtitle: String {
         if let subtitle, !subtitle.isEmpty {
@@ -25,8 +24,12 @@ struct ChannelInlinePlayerBar: View {
         return channel.serverName
     }
 
+    private var isCompactAudio: Bool {
+        ownsActivePlayback && playerStore.isPlayingAudioOnly
+    }
+
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: isCompactAudio ? 6 : 8) {
             Group {
                 if isRegularWidth {
                     playerSurface
@@ -72,39 +75,27 @@ struct ChannelInlinePlayerBar: View {
             }
             .padding(.horizontal, Theme.screenPadding)
         }
-        .padding(.top, 8)
-        .padding(.bottom, 8)
+        .padding(.top, isCompactAudio ? 6 : 8)
+        .padding(.bottom, isCompactAudio ? 6 : 8)
         .background(Theme.canvasBackground)
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(Theme.borderHairline)
                 .frame(height: 0.5)
         }
-        .fullscreenPlaybackPresentation(
-            controller: fullscreenController,
-            ownsActivePlayback: ownsActivePlayback,
-            channels: channels,
-            eventTitle: subtitle,
-            competitionLabel: channel.name,
-            onSelectChannel: onSelectChannel,
-            onToggleFavorite: onToggleFavorite,
-            onRetry: onRetry,
-            onNextChannel: onNextChannel
-        )
     }
 
     private var playerSurface: some View {
         LiveVideoPlayerView(
             isFullscreenSurface: false,
             isBoundToActivePlayback: ownsActivePlayback,
+            showsCompactAudioTitle: false,
             hasConfiguredServers: true,
             channelCount: channels.count,
             isDrawerOpen: false,
             onRetry: onRetry,
             onNextChannel: onNextChannel,
-            onToggleFullscreen: {
-                fullscreenController.enterFullscreen(playerStore: playerStore, isManual: true)
-            },
+            onToggleFullscreen: onEnterFullscreen,
             onToggleDrawer: {},
             onOpenSettings: onOpenSettings
         )

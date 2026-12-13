@@ -524,4 +524,238 @@ struct LiveFirstMatchingTests {
         #expect(!store.isMatchingUpcomingChannels)
         #expect(store.hasCompletedInitialMatch)
     }
+
+    @Test("Defers matching of collapsed UPCOMING events until explicitly requested")
+    func defersLaterEventsWhenUpcomingCollapsedByDefault() async throws {
+        let now = Date.now
+        let iso = ISO8601DateFormatter()
+        let generatedAt = iso.string(from: now)
+
+        let liveStart = now.addingTimeInterval(-900)
+        let liveEnd = now.addingTimeInterval(3600)
+        let soonStart = now.addingTimeInterval(3600)
+        let soonEnd = now.addingTimeInterval(7200)
+        let laterStart = now.addingTimeInterval(5 * 3600)
+        let laterEnd = now.addingTimeInterval(7 * 3600)
+
+        let live1 = pickJSON(
+            id: "live-1",
+            title: "Arsenal vs Chelsea",
+            startAt: liveStart,
+            endAt: liveEnd,
+            country: "UK",
+            channelID: "SkySportsPL.uk",
+            channelName: "Sky Sports Premier League"
+        )
+        let live2 = pickJSON(
+            id: "live-2",
+            title: "Liverpool vs Everton",
+            startAt: liveStart,
+            endAt: liveEnd,
+            country: "UK",
+            channelID: "SkySportsPL.uk",
+            channelName: "Sky Sports Premier League"
+        )
+        let soon1 = pickJSON(
+            id: "soon-1",
+            title: "Man City vs Spurs",
+            startAt: soonStart,
+            endAt: soonEnd,
+            country: "UK",
+            channelID: "SkySportsPL.uk",
+            channelName: "Sky Sports Premier League"
+        )
+        let later1 = pickJSON(
+            id: "later-1",
+            title: "Real Madrid vs Sevilla",
+            startAt: laterStart,
+            endAt: laterEnd,
+            country: "UK",
+            channelID: "SkySportsPL.uk",
+            channelName: "Sky Sports Premier League"
+        )
+
+        installFeedMock(
+            now: now,
+            picksJSON: """
+            {
+              "generatedAt": "\(generatedAt)",
+              "picks": [\(live1), \(live2), \(soon1), \(later1)]
+            }
+            """,
+            liveSportsJSON: """
+            {
+              "generatedAt": "\(generatedAt)",
+              "picks": []
+            }
+            """
+        )
+        defer { LiveFirstMockURLProtocol.handler = nil }
+
+        let server = makeServer()
+        let skyChannel = makeChannel(
+            serverID: server.id,
+            streamID: 101,
+            name: "UK| Sky Sports Premier League FHD",
+            epgID: "SkySportsPL.uk",
+            region: .uk
+        )
+
+        let store = SportsGridStore(feedClient: HeyWhatsOnClient(session: makeSession()))
+        await store.refreshFeed(
+            forceRefresh: false,
+            channels: [skyChannel],
+            serversByID: [server.id: server],
+            preferredRegions: [.uk],
+            prioritizeLiveEvents: true,
+            homeFilter: .editorsPicks,
+            deferCollapsedUpcoming: true,
+            now: now
+        )
+        await store.waitForPendingUpcomingMatch()
+
+        #expect(!store.matchedChannels(for: "live-1").isEmpty)
+        #expect(!store.matchedChannels(for: "live-2").isEmpty)
+        #expect(!store.matchedChannels(for: "soon-1").isEmpty)
+        #expect(store.matchedChannels(for: "later-1").isEmpty)
+        #expect(store.hasDeferredUpcomingMatches)
+        #expect(store.laterEventsCount(at: now, filter: .editorsPicks, watchableOnly: false, searchText: "") == 1)
+
+        store.matchDeferredUpcomingIfNeeded()
+        await store.waitForPendingUpcomingMatch()
+
+        #expect(!store.hasDeferredUpcomingMatches)
+        #expect(!store.matchedChannels(for: "later-1").isEmpty)
+    }
+
+    @Test("Single-pass displaySnapshot matches individual query helpers and increments matchRevision")
+    func displaySnapshotMatchesIndividualHelpersAndIncrementsMatchRevision() async throws {
+        let now = Date.now
+        let iso = ISO8601DateFormatter()
+        let generatedAt = iso.string(from: now)
+
+        let liveStart = now.addingTimeInterval(-600)
+        let liveEnd = now.addingTimeInterval(3600)
+        let soonStart = now.addingTimeInterval(3600)
+        let soonEnd = now.addingTimeInterval(7200)
+        let laterStart = now.addingTimeInterval(18_000)
+        let laterEnd = now.addingTimeInterval(21_600)
+
+        let live1 = pickJSON(
+            id: "s-live-1",
+            title: "Arsenal vs Chelsea",
+            startAt: liveStart,
+            endAt: liveEnd,
+            country: "UK",
+            channelID: "SkySportsPL.uk",
+            channelName: "Sky Sports Premier League"
+        )
+        let live2 = pickJSON(
+            id: "s-live-2",
+            title: "Liverpool vs Everton",
+            startAt: liveStart,
+            endAt: liveEnd,
+            country: "UK",
+            channelID: "SkySportsPL.uk",
+            channelName: "Sky Sports Premier League"
+        )
+        let soon1 = pickJSON(
+            id: "s-soon-1",
+            title: "Man City vs Spurs",
+            startAt: soonStart,
+            endAt: soonEnd,
+            country: "UK",
+            channelID: "SkySportsPL.uk",
+            channelName: "Sky Sports Premier League"
+        )
+        let later1 = pickJSON(
+            id: "s-later-1",
+            title: "Real Madrid vs Sevilla",
+            startAt: laterStart,
+            endAt: laterEnd,
+            country: "UK",
+            channelID: "SkySportsPL.uk",
+            channelName: "Sky Sports Premier League"
+        )
+        let nonPick = pickJSON(
+            id: "s-nonpick-1",
+            title: "PSV vs Ajax",
+            startAt: soonStart,
+            endAt: soonEnd,
+            country: "UK",
+            channelID: "SkySportsPL.uk",
+            channelName: "Sky Sports Premier League"
+        )
+
+        installFeedMock(
+            now: now,
+            picksJSON: """
+            {
+              "generatedAt": "\(generatedAt)",
+              "picks": [\(live1), \(live2), \(soon1), \(later1)]
+            }
+            """,
+            liveSportsJSON: """
+            {
+              "generatedAt": "\(generatedAt)",
+              "picks": [\(nonPick)]
+            }
+            """
+        )
+        defer { LiveFirstMockURLProtocol.handler = nil }
+
+        let server = makeServer()
+        let skyChannel = makeChannel(
+            serverID: server.id,
+            streamID: 101,
+            name: "UK| Sky Sports Premier League FHD",
+            epgID: "SkySportsPL.uk",
+            region: .uk
+        )
+
+        let store = SportsGridStore(feedClient: HeyWhatsOnClient(session: makeSession()))
+        #expect(store.matchRevision == 0)
+
+        await store.refreshFeed(
+            forceRefresh: false,
+            channels: [skyChannel],
+            serversByID: [server.id: server],
+            preferredRegions: [.uk],
+            prioritizeLiveEvents: true,
+            homeFilter: .editorsPicks,
+            deferCollapsedUpcoming: false,
+            now: now
+        )
+        await store.waitForPendingUpcomingMatch()
+
+        #expect(store.matchRevision >= 2)
+
+        for filter in [HomeFeedFilter.editorsPicks, HomeFeedFilter.all, HomeFeedFilter.sport("Football")] {
+            for watchableOnly in [false, true] {
+                for expandOverride: Bool? in [nil, false, true] {
+                    let snapshot = store.displaySnapshot(
+                        at: now,
+                        filter: filter,
+                        watchableOnly: watchableOnly,
+                        searchText: "",
+                        upcomingExpandedOverride: expandOverride
+                    )
+
+                    #expect(snapshot.editorsPicksCount == store.editorsPicksCount(at: now, watchableOnly: watchableOnly))
+                    #expect(snapshot.allEventsCount == store.allVisibleEventsCount(at: now, watchableOnly: watchableOnly))
+                    #expect(snapshot.allLiveCount == store.liveNowEvents(at: now, filter: .all, watchableOnly: watchableOnly, searchText: "").count)
+                    #expect(snapshot.sportCounts.map(\.sport) == store.sportFilterCounts(at: now, watchableOnly: watchableOnly).map(\.sport))
+                    #expect(snapshot.sportCounts.map(\.count) == store.sportFilterCounts(at: now, watchableOnly: watchableOnly).map(\.count))
+                    #expect(snapshot.liveEvents.map(\.id) == store.liveNowEvents(at: now, filter: filter, watchableOnly: watchableOnly, searchText: "").map(\.id))
+                    #expect(snapshot.soonEvents.map(\.id) == store.startingSoonEvents(at: now, filter: filter, watchableOnly: watchableOnly, searchText: "").map(\.id))
+                    #expect(snapshot.laterEventsCount == store.laterEventsCount(at: now, filter: filter, watchableOnly: watchableOnly, searchText: ""))
+                    if !snapshot.isUpcomingCollapsed {
+                        #expect(snapshot.laterEvents.map(\.id) == store.laterEvents(at: now, filter: filter, watchableOnly: watchableOnly, searchText: "").map(\.id))
+                    } else {
+                        #expect(snapshot.laterEvents.isEmpty)
+                    }
+                }
+            }
+        }
+    }
 }

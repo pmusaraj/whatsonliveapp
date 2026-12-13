@@ -5,42 +5,20 @@ import SwiftUI
 struct WhatsOnLiveApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
-    private let sharedModelContainer: ModelContainer = {
-        let schema = Schema([
-            XtreamServer.self,
-            LiveCategory.self,
-            LiveChannel.self,
-            EPGProgram.self,
-            ChannelOverride.self
-        ])
-        let configuration = ModelConfiguration(
-            schema: schema,
-            isStoredInMemoryOnly: false,
-            cloudKitDatabase: .none
-        )
-        do {
-            return try ModelContainer(for: schema, configurations: [configuration])
-        } catch {
-            fatalError("Could not create ModelContainer: \(error)")
-        }
-    }()
-
-    @State private var appStore = AppStore()
-    @State private var serverStore = ServerStore()
-    @State private var cloudSyncStore = CloudSyncStore()
-    @State private var sportsGridStore = SportsGridStore()
-    @State private var playerStore = PlayerStore()
+    private let dependencies = AppDependencies.shared
 
     var body: some Scene {
         WindowGroup {
             RootView()
-                .environment(appStore)
-                .environment(serverStore)
-                .environment(cloudSyncStore)
-                .environment(sportsGridStore)
-                .environment(playerStore)
+                .environment(dependencies.appStore)
+                .environment(dependencies.serverStore)
+                .environment(dependencies.cloudSyncStore)
+                .environment(dependencies.sportsGridStore)
+                .environment(dependencies.playerStore)
+                .environment(dependencies.radioGridStore)
+                .environment(dependencies.radioPlaybackController)
                 .preferredColorScheme(.dark)
         }
-        .modelContainer(sharedModelContainer)
+        .modelContainer(dependencies.modelContainer)
     }
 }

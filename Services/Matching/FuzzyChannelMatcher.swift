@@ -1,6 +1,34 @@
 import Foundation
 
 enum FuzzyChannelMatcher {
+    struct TokenProfile: Sendable {
+        let lookupKey: String
+        let tokens: [String]
+        let tokenSet: Set<String>
+        let numbers: [String]
+        let qualifiers: Set<String>
+        let hasPlus: Bool
+        let compact: String
+        let indexableTokens: [String]
+
+        init?(rawName: String) {
+            let key = NetworkAliasRegistry.canonicalLookupKey(rawName)
+            guard !key.isEmpty else { return nil }
+            let normalized = FuzzyChannelMatcher.normalizedTokens(from: key)
+            guard !normalized.isEmpty else { return nil }
+
+            let set = Set(normalized)
+            self.lookupKey = key
+            self.tokens = normalized
+            self.tokenSet = set
+            self.numbers = normalized.filter { $0.allSatisfy(\.isNumber) }
+            self.qualifiers = set.intersection(FuzzyChannelMatcher.qualifierTokens)
+            self.hasPlus = set.contains("plus")
+            self.compact = normalized.joined()
+            self.indexableTokens = set.filter { !$0.allSatisfy(\.isNumber) && $0.count >= 3 }
+        }
+    }
+
     private static let fillerTokens: Set<String> = ["the", "ch", "channel"]
 
     private static let qualifierTokens: Set<String> = [
@@ -33,51 +61,57 @@ enum FuzzyChannelMatcher {
             return nil
         }
 
-        let channelKey = NetworkAliasRegistry.canonicalLookupKey(channelName)
-        let targetKey = NetworkAliasRegistry.canonicalLookupKey(targetName)
-        guard !channelKey.isEmpty, !targetKey.isEmpty else { return nil }
+        guard let channelProfile = TokenProfile(rawName: channelName),
+              let targetProfile = TokenProfile(rawName: targetName) else {
+            return nil
+        }
 
-        let channelTokens = normalizedTokens(from: channelKey)
-        let targetTokens = normalizedTokens(from: targetKey)
-        guard !channelTokens.isEmpty, !targetTokens.isEmpty else { return nil }
+        return score(
+            channel: channelProfile,
+            channelRegion: channelRegion,
+            against: targetProfile,
+            targetRegion: targetRegion
+        )
+    }
+
+    static func score(
+        channel: TokenProfile,
+        channelRegion: BroadcastRegion,
+        against target: TokenProfile,
+        targetRegion: BroadcastRegion
+    ) -> Int? {
+        guard channelRegion == targetRegion || channelRegion == .other else {
+            return nil
+        }
 
         // Strict number safety: numbered variants must match exactly.
-        let channelNumbers = channelTokens.filter { $0.allSatisfy(\.isNumber) }
-        let targetNumbers = targetTokens.filter { $0.allSatisfy(\.isNumber) }
-        if !targetNumbers.isEmpty {
-            guard channelNumbers == targetNumbers else { return nil }
-        } else if channelNumbers.contains(where: { $0 != "1" }) {
+        if !target.numbers.isEmpty {
+            guard channel.numbers == target.numbers else { return nil }
+        } else if channel.numbers.contains(where: { $0 != "1" }) {
             return nil
         }
-
-        let channelSet = Set(channelTokens)
-        let targetSet = Set(targetTokens)
 
         // Protect distinguishing sub-brand qualifiers ("plus", "foot", "news", etc.).
-        if channelSet.contains("plus") != targetSet.contains("plus") {
+        if channel.hasPlus != target.hasPlus {
             return nil
         }
-        let channelQualifiers = channelSet.intersection(qualifierTokens)
-        let targetQualifiers = targetSet.intersection(qualifierTokens)
-        if channelQualifiers != targetQualifiers {
+        if channel.qualifiers != target.qualifiers {
             return nil
         }
 
-        let channelCompact = channelTokens.joined()
-        let targetCompact = targetTokens.joined()
-        if channelCompact == targetCompact {
+        if channel.compact == target.compact {
             return channelRegion == targetRegion ? 58 : 45
         }
 
-        let intersection = channelSet.intersection(targetSet)
+        let intersection = channel.tokenSet.intersection(target.tokenSet)
         guard intersection.contains(where: { !$0.allSatisfy(\.isNumber) && $0.count >= 3 }) else {
             return nil
         }
 
-        let unionCount = channelSet.union(targetSet).count
+        let unionCount = channel.tokenSet.count + target.tokenSet.count - intersection.count
         guard unionCount > 0 else { return nil }
         let jaccard = Double(intersection.count) / Double(unionCount)
-        let targetCoverage = Double(intersection.count) / Double(targetSet.count)
+        let targetCoverage = Double(intersection.count) / Double(target.tokenSet.count)
 
         if channelRegion == targetRegion {
             if (targetCoverage == 1.0 && jaccard >= 0.6) || jaccard >= 0.67 {
@@ -95,9 +129,9 @@ enum FuzzyChannelMatcher {
         channels: [(channel: LiveChannelSnapshot, isCategoryEnabled: Bool)],
         limit: Int = 2
     ) -> [ChannelDiagnosticCandidate] {
-        let broadcastKey = NetworkAliasRegistry.canonicalLookupKey(broadcast.channelName)
-        let broadcastTokens = Set(normalizedTokens(from: broadcastKey))
-        guard !broadcastTokens.isEmpty else { return [] }
+        guard let broadcastProfile = TokenProfile(rawName: broadcast.channelName) else {
+            return []
+        }
 
         var candidates: [ChannelDiagnosticCandidate] = []
 
@@ -107,9 +141,10 @@ enum FuzzyChannelMatcher {
                 continue
             }
 
-            let channelKey = NetworkAliasRegistry.canonicalLookupKey(channel.normalizedName)
-            let channelTokens = Set(normalizedTokens(from: channelKey))
-            let overlap = channelTokens.intersection(broadcastTokens)
+            guard let channelProfile = TokenProfile(rawName: channel.normalizedName) else {
+                continue
+            }
+            let overlap = channelProfile.tokenSet.intersection(broadcastProfile.tokenSet)
             guard overlap.contains(where: { !$0.allSatisfy(\.isNumber) && $0.count >= 3 }) else {
                 continue
             }
@@ -119,9 +154,10 @@ enum FuzzyChannelMatcher {
                 candidateScore += 20
             }
             if let fuzzyScore = Self.score(
-                channelName: channel.normalizedName,
+                channel: channelProfile,
                 channelRegion: channel.region,
-                against: broadcast
+                against: broadcastProfile,
+                targetRegion: broadcast.region
             ) {
                 candidateScore += fuzzyScore
             }

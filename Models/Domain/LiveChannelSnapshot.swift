@@ -21,6 +21,8 @@ struct LiveChannelSnapshot: Identifiable, Hashable, Sendable {
     var directStreamURL: String = ""
     var streamUserAgent: String = ""
     var resolvedEPGChannelID: String = ""
+    var isRadio: Bool = false
+    var languageHint: String = ""
 
     func withFavorite(_ isFavorite: Bool) -> LiveChannelSnapshot {
         LiveChannelSnapshot(
@@ -43,7 +45,9 @@ struct LiveChannelSnapshot: Identifiable, Hashable, Sendable {
             isFavorite: isFavorite,
             directStreamURL: directStreamURL,
             streamUserAgent: streamUserAgent,
-            resolvedEPGChannelID: resolvedEPGChannelID
+            resolvedEPGChannelID: resolvedEPGChannelID,
+            isRadio: isRadio,
+            languageHint: languageHint
         )
     }
 }

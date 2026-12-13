@@ -9,6 +9,8 @@ final class ChannelsBrowserViewModel {
     private static let prefetchThreshold = 30
 
     private var allItems: [ChannelBrowserItem] = []
+    private var allItemIndexByID: [String: Int] = [:]
+    private var filteredItemIndexByID: [String: Int] = [:]
     private var rawCategories: [(id: String, serverID: UUID, name: String, isAdult: Bool)] = []
     private var orderedServerIDs: [UUID] = []
     private var serverNamesByID: [UUID: String] = [:]
@@ -41,7 +43,7 @@ final class ChannelsBrowserViewModel {
     }
 
     func item(for channelID: String) -> ChannelBrowserItem? {
-        allItems.first { $0.id == channelID }
+        allItemIndexByID[channelID].map { allItems[$0] }
     }
 
     var playbackContextTitle: String {
@@ -115,6 +117,7 @@ final class ChannelsBrowserViewModel {
                 searchableText: Self.foldForSearch("\(channel.name) \(channel.categoryName) \(channel.epgChannelID)")
             )
         }
+        rebuildAllItemIndex()
 
         loadedRevision = catalogRevision
         self.showAdultContent = showAdultContent
@@ -131,6 +134,7 @@ final class ChannelsBrowserViewModel {
         showAdultContent: Bool
     ) {
         allItems = items
+        rebuildAllItemIndex()
         rawCategories = categories
         self.serverNamesByID = serverNamesByID
         self.serverColorTokensByID = serverColorTokensByID
@@ -179,18 +183,18 @@ final class ChannelsBrowserViewModel {
     }
 
     func applyFavorite(channelID: String, isFavorite: Bool) {
-        guard let index = allItems.firstIndex(where: { $0.id == channelID }),
+        guard let index = allItemIndexByID[channelID],
               allItems[index].isFavorite != isFavorite else {
             return
         }
 
         allItems[index].isFavorite = isFavorite
 
-        if let filteredIndex = filteredItems.firstIndex(where: { $0.id == channelID }) {
+        if let filteredIndex = filteredItemIndexByID[channelID] {
             filteredItems[filteredIndex].isFavorite = isFavorite
-        }
-        if let displayedIndex = displayedItems.firstIndex(where: { $0.id == channelID }) {
-            displayedItems[displayedIndex].isFavorite = isFavorite
+            if filteredIndex < displayedItems.count && displayedItems[filteredIndex].id == channelID {
+                displayedItems[filteredIndex].isFavorite = isFavorite
+            }
         }
     }
 
@@ -200,8 +204,11 @@ final class ChannelsBrowserViewModel {
         guard displayedItems[thresholdIndex...].contains(where: { $0.id == currentItemID }) else {
             return
         }
+        let previousCount = displayedItems.count
         displayLimit = min(displayLimit + pageSize, filteredItems.count)
-        displayedItems = Array(filteredItems.prefix(displayLimit))
+        if displayLimit > previousCount {
+            displayedItems.append(contentsOf: filteredItems[previousCount..<displayLimit])
+        }
     }
 
     static func foldForSearch(_ raw: String) -> String {
@@ -210,10 +217,37 @@ final class ChannelsBrowserViewModel {
             .lowercased()
     }
 
+    private func rebuildAllItemIndex() {
+        var indexMap: [String: Int] = [:]
+        indexMap.reserveCapacity(allItems.count)
+        for (index, item) in allItems.enumerated() {
+            indexMap[item.id] = index
+        }
+        allItemIndexByID = indexMap
+    }
+
     private func rebuildIndexesAndFilter() {
+        if let selectedServerID, !orderedServerIDs.contains(selectedServerID) {
+            self.selectedServerID = nil
+        }
+
+        let activeServerID = self.selectedServerID
+        let activeCategoryKey: String? = if case .category(let key) = scope {
+            key
+        } else {
+            nil
+        }
+
         var totalAllServers = 0
         var countsByServerID: [UUID: Int] = [:]
         countsByServerID.reserveCapacity(orderedServerIDs.count)
+
+        var visible = 0
+        var countsByCategoryKey: [String: Int] = [:]
+        countsByCategoryKey.reserveCapacity(rawCategories.count)
+
+        var matches: [ChannelBrowserItem] = []
+        matches.reserveCapacity(activeServerID == nil && activeCategoryKey == nil && foldedSearchQuery.isEmpty ? allItems.count : 128)
 
         for item in allItems {
             if !showAdultContent && item.isAdult {
@@ -221,6 +255,20 @@ final class ChannelsBrowserViewModel {
             }
             totalAllServers += 1
             countsByServerID[item.serverID, default: 0] += 1
+
+            if let activeServerID, item.serverID != activeServerID {
+                continue
+            }
+            visible += 1
+            countsByCategoryKey[item.categoryKey, default: 0] += 1
+
+            if let activeCategoryKey, item.categoryKey != activeCategoryKey {
+                continue
+            }
+            if !foldedSearchQuery.isEmpty && !item.searchableText.contains(foldedSearchQuery) {
+                continue
+            }
+            matches.append(item)
         }
 
         serverOptions = orderedServerIDs.map { serverID in
@@ -232,26 +280,6 @@ final class ChannelsBrowserViewModel {
             )
         }
 
-        if let selectedServerID, !orderedServerIDs.contains(selectedServerID) {
-            self.selectedServerID = nil
-        }
-
-        var visible = 0
-        var countsByCategoryKey: [String: Int] = [:]
-        countsByCategoryKey.reserveCapacity(rawCategories.count)
-
-        for item in allItems {
-            if !showAdultContent && item.isAdult {
-                continue
-            }
-            if let activeServerID = self.selectedServerID, item.serverID != activeServerID {
-                continue
-            }
-            visible += 1
-            countsByCategoryKey[item.categoryKey, default: 0] += 1
-        }
-
-        let activeServerID = self.selectedServerID
         let eligibleCategories = rawCategories.filter { category in
             (activeServerID == nil || category.serverID == activeServerID) &&
             (showAdultContent || !category.isAdult) &&
@@ -280,16 +308,23 @@ final class ChannelsBrowserViewModel {
             )
         }
 
+        var scopeWasReset = false
         if case .category(let key) = scope,
            !categoryOptions.contains(where: { $0.id == key }) {
             scope = .all
+            scopeWasReset = true
         }
 
         totalAllServersCount = totalAllServers
         visibleCount = visible
         updateCurrentServerLabel()
         updateCurrentFilterLabel()
-        rebuildFilteredItems()
+
+        if scopeWasReset {
+            rebuildFilteredItems()
+        } else {
+            applyFilteredMatches(matches)
+        }
     }
 
     private func updateCurrentServerLabel() {
@@ -339,7 +374,17 @@ final class ChannelsBrowserViewModel {
             matches.append(item)
         }
 
+        applyFilteredMatches(matches)
+    }
+
+    private func applyFilteredMatches(_ matches: [ChannelBrowserItem]) {
         filteredItems = matches
+        var indexMap: [String: Int] = [:]
+        indexMap.reserveCapacity(matches.count)
+        for (index, item) in matches.enumerated() {
+            indexMap[item.id] = index
+        }
+        filteredItemIndexByID = indexMap
         displayLimit = min(max(displayLimit, pageSize), matches.count)
         displayedItems = Array(matches.prefix(displayLimit))
     }

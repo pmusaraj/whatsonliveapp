@@ -10,18 +10,26 @@ final class FullscreenPresentationController {
     var isFullscreenPresented = false
     private(set) var isFullscreenCoverActive = false
 
+    private let presentationTimeout: Duration
+    @ObservationIgnored
+    private var presentationWatchdogTask: Task<Void, Never>?
+
     #if !os(tvOS)
     private var rotationState = RotationFullscreenState()
     @ObservationIgnored
     private var rotationDebounceTask: Task<Void, Never>?
     #endif
 
+    init(presentationTimeout: Duration = .milliseconds(1200)) {
+        self.presentationTimeout = presentationTimeout
+    }
+
     func enterFullscreen(
         playerStore: PlayerStore,
         preferred: FullscreenLandscapeTarget? = nil,
         isManual: Bool = true
     ) {
-        guard !isFullscreenPresented, !playerStore.isTransitioningFullscreen else { return }
+        guard !isFullscreenPresented, !playerStore.isTransitioningFullscreen, !playerStore.isPlayingAudioOnly else { return }
         #if !os(tvOS)
         rotationDebounceTask?.cancel()
         if isManual && OrientationManager.isPhone {
@@ -33,12 +41,26 @@ final class FullscreenPresentationController {
         playerStore.beginFullscreenEnter()
         OrientationManager.shared.enterFullscreenLandscape(preferred: preferred)
         isFullscreenPresented = true
+
+        let timeout = presentationTimeout
+        presentationWatchdogTask?.cancel()
+        presentationWatchdogTask = Task { [weak self] in
+            if timeout > .zero {
+                try? await Task.sleep(for: timeout)
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.presentationWatchdogTask = nil
+            guard self.isFullscreenPresented, !self.isFullscreenCoverActive else { return }
+            self.handleFullscreenDismiss(playerStore: playerStore)
+        }
     }
 
     func exitFullscreen(
         playerStore: PlayerStore,
         isManual: Bool
     ) {
+        presentationWatchdogTask?.cancel()
+        presentationWatchdogTask = nil
         #if !os(tvOS)
         rotationDebounceTask?.cancel()
         if isManual && OrientationManager.isPhone {
@@ -60,11 +82,15 @@ final class FullscreenPresentationController {
     }
 
     func handleFullscreenPresented(playerStore: PlayerStore) {
+        presentationWatchdogTask?.cancel()
+        presentationWatchdogTask = nil
         isFullscreenCoverActive = true
         playerStore.completeFullscreenEnter()
     }
 
     func handleFullscreenDismiss(playerStore: PlayerStore) {
+        presentationWatchdogTask?.cancel()
+        presentationWatchdogTask = nil
         #if !os(tvOS)
         rotationDebounceTask?.cancel()
         #endif
@@ -76,6 +102,8 @@ final class FullscreenPresentationController {
 
     func syncExternalFullscreenChange(playerStore: PlayerStore) {
         if !playerStore.isFullscreen {
+            presentationWatchdogTask?.cancel()
+            presentationWatchdogTask = nil
             isFullscreenPresented = false
         }
     }
@@ -85,6 +113,8 @@ final class FullscreenPresentationController {
     }
 
     func handleHostDisappear(playerStore: PlayerStore, ownsActivePlayback: Bool = true) {
+        presentationWatchdogTask?.cancel()
+        presentationWatchdogTask = nil
         #if !os(tvOS)
         rotationDebounceTask?.cancel()
         #endif
@@ -112,11 +142,17 @@ final class FullscreenPresentationController {
 
     #if !os(tvOS)
     func handleDeviceOrientationChange(playerStore: PlayerStore) {
-        guard OrientationManager.isPhone, !playerStore.isTransitioningFullscreen, !playerStore.isPiPActive else { return }
+        guard OrientationManager.isPhone,
+              !playerStore.isTransitioningFullscreen,
+              !playerStore.isPiPActive,
+              !playerStore.isPlayingAudioOnly else { return }
         rotationDebounceTask?.cancel()
         rotationDebounceTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
-            guard let self, !Task.isCancelled, !playerStore.isTransitioningFullscreen else { return }
+            guard let self,
+                  !Task.isCancelled,
+                  !playerStore.isTransitioningFullscreen,
+                  !playerStore.isPlayingAudioOnly else { return }
             let physical = OrientationManager.physicalOrientation()
             switch self.rotationState.handlePhysicalOrientation(physical, isFullscreen: self.isFullscreenPresented) {
             case .none:

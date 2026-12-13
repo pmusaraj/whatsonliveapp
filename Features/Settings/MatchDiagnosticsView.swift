@@ -112,7 +112,7 @@ struct MatchDiagnosticsView: View {
         isRecomputing = true
         defer { isRecomputing = false }
 
-        serverStore.reNormalizeStoredData(
+        await serverStore.reNormalizeStoredData(
             modelContext: modelContext,
             enableNewlyDetectedCategories: false
         )

@@ -10,6 +10,7 @@ enum NetworkAliasRegistry {
     }
 
     private static let remoteAliasStorage = OSAllocatedUnfairLock(initialState: RemoteAliasStore())
+    private static let alphanumerics = CharacterSet.alphanumerics
 
     private static let trailingLookupSuffixes: Set<String> = [
         "us", "usa", "uk", "gb", "ca", "can", "qc",
@@ -59,6 +60,8 @@ enum NetworkAliasRegistry {
         var globalAliasesMap: [String: String] = [:]
         var regionXMLTVAliases: [BroadcastRegion: [String: String]] = [:]
         var globalXMLTVAliases: [String: String] = [:]
+        var deferredTargetEntries: [(region: BroadcastRegion, strippedXMLTV: String, targetKey: String)] = []
+        deferredTargetEntries.reserveCapacity(entries.count)
 
         for entry in entries {
             let region = BroadcastRegion(countryCode: entry.country)
@@ -85,13 +88,23 @@ enum NetworkAliasRegistry {
                 }
             }
 
-            let canonicalID: String? = if let explicit = entry.canonicalNetworkId, !explicit.isEmpty {
-                explicit
+            let explicitCanonical = (entry.canonicalNetworkId?.isEmpty == false) ? entry.canonicalNetworkId : nil
+            var cachedTargetKey: String?
+            if !strippedXMLTV.isEmpty || explicitCanonical == nil {
+                let cleanedTarget = ChannelNormalizer.cleanedNameOnly(from: entry.targetName)
+                cachedTargetKey = canonicalLookupKey(cleanedTarget)
+            }
+
+            if !strippedXMLTV.isEmpty, let targetKey = cachedTargetKey, !targetKey.isEmpty {
+                deferredTargetEntries.append((region: region, strippedXMLTV: strippedXMLTV, targetKey: targetKey))
+            }
+
+            let canonicalID: String? = if let explicitCanonical {
+                explicitCanonical
+            } else if let targetKey = cachedTargetKey {
+                resolveBuiltIn(lookupKey: targetKey, region: region)
             } else {
-                resolveBuiltIn(
-                    cleanedName: ChannelNormalizer.cleanedNameOnly(from: entry.targetName),
-                    region: region
-                )
+                nil
             }
             guard let canonicalID, !canonicalID.isEmpty else { continue }
 
@@ -109,22 +122,13 @@ enum NetworkAliasRegistry {
         }
 
         // Second pass: index targetName for XMLTV lookup only if no explicit alias claimed that key.
-        for entry in entries {
-            let region = BroadcastRegion(countryCode: entry.country)
-            let strippedXMLTV = HeyWhatsOnClient.stripProviderPrefix(from: entry.targetXmltvId)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            guard !strippedXMLTV.isEmpty else { continue }
-
-            let targetKey = canonicalLookupKey(ChannelNormalizer.cleanedNameOnly(from: entry.targetName))
-            guard !targetKey.isEmpty else { continue }
-
-            if region == .other {
-                if globalXMLTVAliases[targetKey] == nil {
-                    globalXMLTVAliases[targetKey] = strippedXMLTV
+        for item in deferredTargetEntries {
+            if item.region == .other {
+                if globalXMLTVAliases[item.targetKey] == nil {
+                    globalXMLTVAliases[item.targetKey] = item.strippedXMLTV
                 }
-            } else if regionXMLTVAliases[region, default: [:]][targetKey] == nil {
-                regionXMLTVAliases[region, default: [:]][targetKey] = strippedXMLTV
+            } else if regionXMLTVAliases[item.region, default: [:]][item.targetKey] == nil {
+                regionXMLTVAliases[item.region, default: [:]][item.targetKey] = item.strippedXMLTV
             }
         }
 
@@ -149,8 +153,7 @@ enum NetworkAliasRegistry {
         }
     }
 
-    private static func resolveBuiltIn(cleanedName: String, region: BroadcastRegion) -> String? {
-        let key = canonicalLookupKey(cleanedName)
+    private static func resolveBuiltIn(lookupKey key: String, region: BroadcastRegion) -> String? {
         guard !key.isEmpty else { return nil }
         if let regionSpecific = regionSpecificAliases[region]?[key] {
             return regionSpecific
@@ -173,27 +176,29 @@ enum NetworkAliasRegistry {
         var result = ""
         result.reserveCapacity(replacedPlus.count)
         var previousWasSpace = true
+        var lastWasDigit = false
 
         for scalar in replacedPlus.unicodeScalars {
-            if CharacterSet.alphanumerics.contains(scalar) {
+            let value = scalar.value
+            let isASCIIAlpha = (value >= 97 && value <= 122)
+            let isASCIIDigit = (value >= 48 && value <= 57)
+            if isASCIIAlpha || isASCIIDigit || alphanumerics.contains(scalar) {
                 let char = Character(scalar)
-                if let last = result.last, !previousWasSpace {
-                    let lastIsDigit = last.isNumber
-                    let currentIsDigit = char.isNumber
-                    if lastIsDigit != currentIsDigit {
-                        result.append(" ")
-                    }
+                let currentIsDigit = isASCIIDigit || (!isASCIIAlpha && char.isNumber)
+                if !previousWasSpace && lastWasDigit != currentIsDigit {
+                    result.append(" ")
                 }
-                result.append(char)
+                result.append(isASCIIAlpha || isASCIIDigit ? char : Character(String(char).lowercased()))
                 previousWasSpace = false
+                lastWasDigit = currentIsDigit
             } else if !previousWasSpace {
                 result.append(" ")
                 previousWasSpace = true
+                lastWasDigit = false
             }
         }
 
         var tokens = result
-            .trimmingCharacters(in: .whitespaces)
             .split(separator: " ")
             .map(String.init)
 

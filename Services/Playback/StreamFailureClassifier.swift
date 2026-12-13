@@ -95,7 +95,7 @@ enum StreamFailureClassifier {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
 
         let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
 
         let trimmedUA = request.userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
         var currentURL = request.url
@@ -144,8 +144,22 @@ enum StreamFailureClassifier {
                     let (bytes, response) = try await session.bytes(for: urlRequest)
                     guard let http = response as? HTTPURLResponse else { break }
 
+                    let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                    let ext = currentURL.pathExtension.lowercased()
+                    let isTextOrManifest = contentType.isEmpty
+                        || contentType.contains("mpegurl")
+                        || contentType.contains("text")
+                        || contentType.contains("json")
+                        || contentType.contains("xml")
+                        || contentType.contains("html")
+                        || ext == "m3u8"
+                        || ext == "m3u"
+                    let shouldReadSnippet = http.statusCode == 403
+                        || http.statusCode == 451
+                        || ((http.statusCode == 200 || http.statusCode == 206) && isTextOrManifest)
+
                     var buffer = Data()
-                    if http.statusCode == 200 || http.statusCode == 206 || http.statusCode == 403 || http.statusCode == 451 {
+                    if shouldReadSnippet {
                         buffer.reserveCapacity(4096)
                         for try await byte in bytes {
                             buffer.append(byte)

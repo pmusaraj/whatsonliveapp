@@ -4,7 +4,7 @@ import Foundation
 struct AutoRefreshPolicy: Sendable, Equatable {
     static let defaultCatalogMaxAge: TimeInterval = 12 * 3600
     static let defaultEPGMaxAge: TimeInterval = 12 * 3600
-    static let defaultSportsFeedMaxAge: TimeInterval = 5 * 60
+    static let defaultSportsFeedMaxAge: TimeInterval = 12 * 3600
     static let defaultFailureRetryCooldown: TimeInterval = 15 * 60
 
     let catalogMaxAge: TimeInterval

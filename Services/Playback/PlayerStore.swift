@@ -41,11 +41,35 @@ final class PlayerStore: PlaybackEngineDelegate {
         activeEngine.engineType
     }
 
+    var isPlayingAudioOnly: Bool {
+        guard let activeChannel else { return false }
+        let snapshot = activeChannel.channel
+        if snapshot.isRadio || SportsCategoryDetector.isRadioCategory(snapshot.categoryName) {
+            return true
+        }
+        if !snapshot.directStreamURL.isEmpty,
+           SportsCategoryDetector.isAudioStreamURL(snapshot.directStreamURL) {
+            return true
+        }
+        if let requestURL = currentRequest?.url,
+           SportsCategoryDetector.isAudioStreamURL(requestURL.absoluteString) {
+            return true
+        }
+        if let telemetry,
+           (playbackState == .playing || playbackState == .paused),
+           consecutiveAudioOnlyTelemetryCount >= 2,
+           telemetry.isAudioOnlyStream {
+            return true
+        }
+        return false
+    }
+
     private var activeEngine: any PlaybackEngine
     private let engineFactory: @MainActor (PlaybackEngineType) -> any PlaybackEngine
     private let sameServerTeardownDelay: Duration
     private let reconnectDelays: [Duration]
     private let connectTimeout: Duration
+    private let stallTimeout: Duration
     private let pipStartupTimeout: Duration
     private let failureClassifier: @Sendable (PlaybackRequest, String, String, String) async -> StreamFailureDiagnosis
 
@@ -67,20 +91,28 @@ final class PlayerStore: PlaybackEngineDelegate {
     private var zapGeneration = 0
     private var lastRecordedWatchGeneration = -1
     private var reconnectAttempt = 0
+    private var consecutiveAudioOnlyTelemetryCount = 0
+    private var lastTeardownAt: ContinuousClock.Instant?
+    private var lastTeardownServerID: UUID?
     private var zapTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var connectTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var stallTimeoutTask: Task<Void, Never>?
     private var failureDiagnosisTask: Task<Void, Never>?
     @ObservationIgnored
     private var pipStartupTask: Task<Void, Never>?
     @ObservationIgnored
     var onPlaybackStarted: (@MainActor (String) -> Void)?
+    @ObservationIgnored
+    var onWillStartPlayback: (@MainActor () -> Void)?
 
     init(
         initialEngineType: PlaybackEngineType = .vlc,
         sameServerTeardownDelay: Duration = .milliseconds(150),
         reconnectDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)],
         connectTimeout: Duration = .seconds(10),
+        stallTimeout: Duration = .seconds(12),
         pipStartupTimeout: Duration = .seconds(2.5),
         failureClassifier: @escaping @Sendable (PlaybackRequest, String, String, String) async -> StreamFailureDiagnosis = StreamFailureClassifier.diagnose,
         engineFactory: @escaping @MainActor (PlaybackEngineType) -> any PlaybackEngine = PlayerStore.defaultEngineFactory
@@ -89,6 +121,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         self.sameServerTeardownDelay = sameServerTeardownDelay
         self.reconnectDelays = reconnectDelays
         self.connectTimeout = connectTimeout
+        self.stallTimeout = stallTimeout
         self.pipStartupTimeout = pipStartupTimeout
         self.failureClassifier = failureClassifier
         let engine = engineFactory(initialEngineType)
@@ -142,10 +175,14 @@ final class PlayerStore: PlaybackEngineDelegate {
         #if !os(tvOS)
         guard currentRequest != nil,
               activeChannel != nil,
-              !isFullscreen,
-              !isTransitioningFullscreen,
-              activeEngine.renderView.superview === departingHost,
-              isPiPActive || isStartingPiP || (requestedAllowsPiP && playbackState.isActiveSession && playbackState != .paused) else {
+              activeEngine.renderView.superview === departingHost else {
+            return
+        }
+        let shouldRescueForFullscreenExit = isExitingFullscreen || isTransitioningFullscreen
+        let shouldRescueForInlinePiP = !isFullscreen && (
+            isPiPActive || isStartingPiP || (requestedAllowsPiP && playbackState.isActiveSession && playbackState != .paused)
+        )
+        guard shouldRescueForFullscreenExit || shouldRescueForInlinePiP else {
             return
         }
         attachRenderViewToPiPAnchor()
@@ -222,10 +259,62 @@ final class PlayerStore: PlaybackEngineDelegate {
         }
 
         guard let url = server.resolvedStreamURL(for: channel.channel, engineType: effectiveEngine) else {
+            zapGeneration += 1
+            let failedGeneration = zapGeneration
+            reconnectAttempt = 0
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            connectTimeoutTask?.cancel()
+            connectTimeoutTask = nil
+            stallTimeoutTask?.cancel()
+            stallTimeoutTask = nil
+            failureDiagnosisTask?.cancel()
+            failureDiagnosisTask = nil
+            pipStartupTask?.cancel()
+            pipStartupTask = nil
+            isStartingPiP = false
+            shouldRestoreWhenPiPStarts = false
+            hasDiagnosedCurrentChannelFailure = false
+            isDiagnosingFailure = false
+            zapTask?.cancel()
+
+            let previousServerID = currentServerID
+            let hadPreviousRequest = currentRequest != nil
+            activeChannel = channel
+            activeServer = server
+            if let restoreDestination {
+                self.restoreDestination = restoreDestination
+            }
+            requestedEngineType = engineType
+            requestedAutoDeinterlace = autoDeinterlace
+            requestedAllowsPiP = allowsPiP
+            hasFallenBackToVLCForCurrentChannel = false
+            isDeinterlaceEnabled = autoDeinterlace
+            currentRequest = nil
+            currentServerID = nil
+            telemetry = nil
+            audioTracks = []
+            consecutiveAudioOnlyTelemetryCount = 0
             errorMessage = "Could not build stream URL for \(channel.channel.name)."
             playbackState = .failed(errorMessage ?? "Invalid stream URL")
+            #if !os(tvOS)
+            clearPiPAnchorIfNeeded()
+            #endif
+
+            let previousTask = zapTask
+            zapTask = Task { @MainActor [weak self] in
+                _ = await previousTask?.result
+                guard let self, self.zapGeneration == failedGeneration else { return }
+                await self.activeEngine.stopAndTeardown()
+                if hadPreviousRequest {
+                    self.lastTeardownAt = ContinuousClock.now
+                    self.lastTeardownServerID = previousServerID
+                }
+            }
             return
         }
+
+        onWillStartPlayback?()
 
         let request = PlaybackRequest(
             url: url,
@@ -243,6 +332,8 @@ final class PlayerStore: PlaybackEngineDelegate {
         reconnectTask = nil
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
+        stallTimeoutTask?.cancel()
+        stallTimeoutTask = nil
         failureDiagnosisTask?.cancel()
         failureDiagnosisTask = nil
         pipStartupTask?.cancel()
@@ -266,6 +357,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         errorMessage = nil
         telemetry = nil
         audioTracks = []
+        consecutiveAudioOnlyTelemetryCount = 0
         playbackState = .connecting
 
         let previousTask = zapTask
@@ -282,11 +374,20 @@ final class PlayerStore: PlaybackEngineDelegate {
             self.clearPiPAnchorIfNeeded()
             #endif
             await self.activeEngine.stopAndTeardown()
+            if hadPreviousRequest {
+                self.lastTeardownAt = ContinuousClock.now
+                self.lastTeardownServerID = previousServerID
+            }
             guard !Task.isCancelled, self.zapGeneration == generation else { return }
 
-            if hadPreviousRequest && previousServerID == server.id && self.sameServerTeardownDelay > .zero {
-                try? await Task.sleep(for: self.sameServerTeardownDelay)
-                guard !Task.isCancelled, self.zapGeneration == generation else { return }
+            if self.sameServerTeardownDelay > .zero,
+               self.lastTeardownServerID == server.id,
+               let lastTeardownAt = self.lastTeardownAt {
+                let elapsed = ContinuousClock.now - lastTeardownAt
+                if elapsed < self.sameServerTeardownDelay {
+                    try? await Task.sleep(for: self.sameServerTeardownDelay - elapsed)
+                    guard !Task.isCancelled, self.zapGeneration == generation else { return }
+                }
             }
 
             if self.activeEngine.engineType != effectiveEngine {
@@ -345,7 +446,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         )
     }
 
-    func stop() {
+    func stop(deactivateAudioSession: Bool = true) {
         zapGeneration += 1
         let generation = zapGeneration
         reconnectAttempt = 0
@@ -353,12 +454,16 @@ final class PlayerStore: PlaybackEngineDelegate {
         reconnectTask = nil
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
+        stallTimeoutTask?.cancel()
+        stallTimeoutTask = nil
         failureDiagnosisTask?.cancel()
         failureDiagnosisTask = nil
         pipStartupTask?.cancel()
         pipStartupTask = nil
         zapTask?.cancel()
 
+        let previousServerID = currentServerID
+        let hadPreviousRequest = currentRequest != nil
         activeChannel = nil
         activeServer = nil
         hasFallenBackToVLCForCurrentChannel = false
@@ -368,6 +473,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         currentServerID = nil
         telemetry = nil
         audioTracks = []
+        consecutiveAudioOnlyTelemetryCount = 0
         errorMessage = nil
         playbackState = .idle
         isFullscreen = false
@@ -388,6 +494,13 @@ final class PlayerStore: PlaybackEngineDelegate {
             _ = await previousTask?.result
             guard let self, self.zapGeneration == generation else { return }
             await self.activeEngine.stopAndTeardown()
+            if hadPreviousRequest {
+                self.lastTeardownAt = ContinuousClock.now
+                self.lastTeardownServerID = previousServerID
+                if deactivateAudioSession && self.zapGeneration == generation {
+                    AudioSessionConfigurator.deactivatePlaybackSession()
+                }
+            }
         }
     }
 
@@ -412,6 +525,16 @@ final class PlayerStore: PlaybackEngineDelegate {
 
     func toggleDeinterlace() {
         isDeinterlaceEnabled.toggle()
+        if let req = currentRequest {
+            currentRequest = PlaybackRequest(
+                url: req.url,
+                userAgent: req.userAgent,
+                autoDeinterlace: isDeinterlaceEnabled,
+                allowsPiP: req.allowsPiP,
+                serverID: req.serverID,
+                channelID: req.channelID
+            )
+        }
         activeEngine.setDeinterlace(isDeinterlaceEnabled)
     }
 
@@ -511,9 +634,19 @@ final class PlayerStore: PlaybackEngineDelegate {
         if state == .playing || state == .paused {
             connectTimeoutTask?.cancel()
             connectTimeoutTask = nil
+            stallTimeoutTask?.cancel()
+            stallTimeoutTask = nil
             failureDiagnosisTask?.cancel()
             failureDiagnosisTask = nil
             isDiagnosingFailure = false
+        } else if state == .buffering,
+                  reconnectAttempt == 0,
+                  !isDiagnosingFailure,
+                  let request = currentRequest {
+            scheduleStallTimeout(for: request, generation: zapGeneration)
+        } else {
+            stallTimeoutTask?.cancel()
+            stallTimeoutTask = nil
         }
         if state == .playing {
             reconnectAttempt = 0
@@ -531,19 +664,28 @@ final class PlayerStore: PlaybackEngineDelegate {
 
     func engineDidUpdateTelemetry(_ telemetry: StreamTelemetry) {
         guard currentRequest != nil else { return }
-        self.telemetry = telemetry
+        if (playbackState == .playing || playbackState == .paused) && telemetry.isAudioOnlyStream {
+            consecutiveAudioOnlyTelemetryCount += 1
+        } else {
+            consecutiveAudioOnlyTelemetryCount = 0
+        }
+        if self.telemetry != telemetry {
+            self.telemetry = telemetry
+        }
     }
 
     func engineDidUpdateAudioTracks(_ tracks: [AudioTrackOption]) {
         guard currentRequest != nil else { return }
-        audioTracks = tracks
+        if audioTracks != tracks {
+            audioTracks = tracks
+        }
     }
 
     func engineDidUpdatePiPActive(_ isActive: Bool) {
         pipStartupTask?.cancel()
         pipStartupTask = nil
+        let wasPiPActiveOrStarting = isPiPActive || isStartingPiP
         isStartingPiP = false
-        let wasPiPActive = isPiPActive
         isPiPActive = isActive
         if isActive {
             isRestoringFromPiP = false
@@ -554,7 +696,7 @@ final class PlayerStore: PlaybackEngineDelegate {
             return
         }
         shouldRestoreWhenPiPStarts = false
-        if wasPiPActive && !isActive && currentRequest != nil && activeChannel != nil {
+        if wasPiPActiveOrStarting && !isActive && currentRequest != nil && activeChannel != nil {
             if isRestoringFromPiP {
                 isRestoringFromPiP = false
                 activeEngine.handleRenderSurfaceAttached()
@@ -576,12 +718,18 @@ final class PlayerStore: PlaybackEngineDelegate {
     }
 
     func engineDidFail(message: String, recoverable: Bool) {
+        handleEngineFailure(message: message, recoverable: recoverable, alreadyTornDown: false)
+    }
+
+    private func handleEngineFailure(message: String, recoverable: Bool, alreadyTornDown: Bool) {
         guard let request = currentRequest else { return }
         if case .failed = playbackState { return }
         guard !isDiagnosingFailure else { return }
 
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
+        stallTimeoutTask?.cancel()
+        stallTimeoutTask = nil
 
         let generation = zapGeneration
         let categoryName = activeChannel?.channel.categoryName ?? ""
@@ -602,9 +750,30 @@ final class PlayerStore: PlaybackEngineDelegate {
         if !hasDiagnosedCurrentChannelFailure {
             hasDiagnosedCurrentChannelFailure = true
             isDiagnosingFailure = true
+            if playbackState == .playing {
+                playbackState = .buffering
+            }
             failureDiagnosisTask?.cancel()
             failureDiagnosisTask = Task { @MainActor [weak self] in
                 guard let self else { return }
+                if !alreadyTornDown {
+                    await self.activeEngine.stopAndTeardown()
+                    self.lastTeardownAt = ContinuousClock.now
+                    self.lastTeardownServerID = request.serverID
+                    guard !Task.isCancelled,
+                          self.zapGeneration == generation,
+                          self.currentRequest?.url == request.url else {
+                        return
+                    }
+                    if self.sameServerTeardownDelay > .zero {
+                        try? await Task.sleep(for: self.sameServerTeardownDelay)
+                        guard !Task.isCancelled,
+                              self.zapGeneration == generation,
+                              self.currentRequest?.url == request.url else {
+                            return
+                        }
+                    }
+                }
                 let diagnosis = await self.failureClassifier(request, message, categoryName, channelName)
                 guard !Task.isCancelled,
                       self.zapGeneration == generation,
@@ -651,12 +820,21 @@ final class PlayerStore: PlaybackEngineDelegate {
         reconnectAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
+        connectTimeoutTask?.cancel()
+        connectTimeoutTask = nil
+        stallTimeoutTask?.cancel()
+        stallTimeoutTask = nil
+        pipStartupTask?.cancel()
+        pipStartupTask = nil
+        isStartingPiP = false
+        shouldRestoreWhenPiPStarts = false
+        zapTask?.cancel()
         zapGeneration += 1
         let fallbackGeneration = zapGeneration
         let fallbackRequest = PlaybackRequest(
             url: vlcURL,
             userAgent: server.resolvedUserAgent(for: channel.channel),
-            autoDeinterlace: requestedAutoDeinterlace,
+            autoDeinterlace: isDeinterlaceEnabled,
             allowsPiP: requestedAllowsPiP,
             serverID: server.id,
             channelID: channel.channel.id
@@ -664,17 +842,28 @@ final class PlayerStore: PlaybackEngineDelegate {
 
         telemetry = nil
         audioTracks = []
+        consecutiveAudioOnlyTelemetryCount = 0
         errorMessage = nil
         playbackState = .connecting
+        #if !os(tvOS)
+        clearPiPAnchorIfNeeded()
+        #endif
 
         let previousTask = zapTask
         zapTask = Task { @MainActor [weak self] in
             _ = await previousTask?.result
             guard let self, !Task.isCancelled, self.zapGeneration == fallbackGeneration else { return }
 
-            self.activeEngine.delegate = nil
             await self.activeEngine.stopAndTeardown()
+            self.activeEngine.delegate = nil
+            self.lastTeardownAt = ContinuousClock.now
+            self.lastTeardownServerID = request.serverID
             guard !Task.isCancelled, self.zapGeneration == fallbackGeneration else { return }
+
+            if self.sameServerTeardownDelay > .zero {
+                try? await Task.sleep(for: self.sameServerTeardownDelay)
+                guard !Task.isCancelled, self.zapGeneration == fallbackGeneration else { return }
+            }
 
             let vlcEngine = self.engineFactory(.vlc)
             vlcEngine.delegate = self
@@ -756,12 +945,43 @@ final class PlayerStore: PlaybackEngineDelegate {
             }
             self.connectTimeoutTask = nil
             await self.activeEngine.stopAndTeardown()
+            self.lastTeardownAt = ContinuousClock.now
+            self.lastTeardownServerID = request.serverID
             guard !Task.isCancelled,
                   self.zapGeneration == generation,
                   self.currentRequest?.url == request.url else {
                 return
             }
-            self.engineDidFail(message: "Connection timed out.", recoverable: true)
+            self.handleEngineFailure(message: "Connection timed out.", recoverable: true, alreadyTornDown: true)
+        }
+    }
+
+    private func scheduleStallTimeout(for request: PlaybackRequest, generation: Int) {
+        stallTimeoutTask?.cancel()
+        stallTimeoutTask = nil
+
+        let timeout = stallTimeout
+        guard timeout > .zero, playbackState == .buffering, !isDiagnosingFailure else { return }
+
+        stallTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard let self,
+                  !Task.isCancelled,
+                  self.zapGeneration == generation,
+                  self.currentRequest?.url == request.url,
+                  self.playbackState == .buffering else {
+                return
+            }
+            self.stallTimeoutTask = nil
+            await self.activeEngine.stopAndTeardown()
+            self.lastTeardownAt = ContinuousClock.now
+            self.lastTeardownServerID = request.serverID
+            guard !Task.isCancelled,
+                  self.zapGeneration == generation,
+                  self.currentRequest?.url == request.url else {
+                return
+            }
+            self.handleEngineFailure(message: "Stream stalled.", recoverable: true, alreadyTornDown: true)
         }
     }
 
@@ -773,6 +993,8 @@ final class PlayerStore: PlaybackEngineDelegate {
     ) {
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
+        stallTimeoutTask?.cancel()
+        stallTimeoutTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         failureDiagnosisTask?.cancel()

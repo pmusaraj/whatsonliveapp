@@ -26,6 +26,12 @@ enum PPVChannelClassifier {
 
     private static let timestampStripPattern = #"^\s*(?:\d{1,2}:\d{2}(?:\s*(?:AM|PM))?(?:\s*(?:UK|GMT|UTC|ET|EST|EDT|PT|CT|CET))?|\d{1,2}[Hh]\d{2})\s*[:\|\-–—/]*\s*"#
 
+    private static let prefixStripRegex = try! NSRegularExpression(pattern: prefixStripPattern)
+    private static let slotPrefixRegex = try! NSRegularExpression(pattern: slotPrefixPattern, options: [.caseInsensitive])
+    private static let timestampStripRegex = try! NSRegularExpression(pattern: timestampStripPattern, options: [.caseInsensitive])
+    private static let nonAlphanumerics = CharacterSet.alphanumerics.inverted
+    private static let titleTrimSet = CharacterSet(charactersIn: ":|-–—/• ")
+
     private static let qualityOrTrailingTokens: Set<String> = [
         "4k", "uhd", "2160p", "fhd", "1080p", "1080i", "hd", "720p", "sd", "480p",
         "raw", "hevc", "h265", "h264", "60fps", "50fps", "fps", "vip", "backup", "bk",
@@ -69,10 +75,16 @@ enum PPVChannelClassifier {
     }
 
     static func extractEventInfo(from rawName: String, categoryName: String) -> ExtractedPPVEvent? {
-        guard !isPlaceholderOrOffline(name: rawName) else { return nil }
+        let foldedRaw = fold(rawName)
+        guard !placeholderTokens.contains(where: { foldedRaw.contains($0) }) else {
+            return nil
+        }
 
         let (cleanedTitle, slotHint) = extractCleanTitleAndSlotHint(from: rawName)
-        guard cleanedTitle.count >= 5 else { return nil }
+        guard cleanedTitle.count(where: \.isLetter) >= 4,
+              cleanedTitle.count >= 5 else {
+            return nil
+        }
 
         let foldedCleaned = fold(cleanedTitle)
         let isMatchup = MatchupTextParser.containsMatchupSeparator(cleanedTitle)
@@ -130,15 +142,19 @@ enum PPVChannelClassifier {
             .replacing("_", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if let prefixRange = working.range(of: prefixStripPattern, options: .regularExpression) {
+        if let prefixMatch = prefixStripRegex.firstMatch(
+            in: working,
+            range: NSRange(working.startIndex..., in: working)
+        ), let prefixRange = Range(prefixMatch.range, in: working) {
             working = String(working[prefixRange.upperBound...])
         }
 
         var slotHints: [String] = []
         for _ in 0 ..< 2 {
-            if let regex = try? NSRegularExpression(pattern: slotPrefixPattern, options: [.caseInsensitive]),
-               let match = regex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)),
-               let matchRange = Range(match.range, in: working) {
+            if let match = slotPrefixRegex.firstMatch(
+                in: working,
+                range: NSRange(working.startIndex..., in: working)
+            ), let matchRange = Range(match.range, in: working) {
                 let matchedText = String(working[matchRange])
                 slotHints.append(matchedText)
                 working = String(working[matchRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -147,9 +163,10 @@ enum PPVChannelClassifier {
             }
         }
 
-        if let tsRegex = try? NSRegularExpression(pattern: timestampStripPattern, options: [.caseInsensitive]),
-           let match = tsRegex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)),
-           let matchRange = Range(match.range, in: working) {
+        if let match = timestampStripRegex.firstMatch(
+            in: working,
+            range: NSRange(working.startIndex..., in: working)
+        ), let matchRange = Range(match.range, in: working) {
             working = String(working[matchRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
@@ -157,7 +174,7 @@ enum PPVChannelClassifier {
             .split(whereSeparator: \.isWhitespace)
             .map(String.init)
             .filter { token in
-                let cleaned = token.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+                let cleaned = token.lowercased().trimmingCharacters(in: nonAlphanumerics)
                 return !qualityOrTrailingTokens.contains(cleaned)
             }
 
@@ -166,10 +183,9 @@ enum PPVChannelClassifier {
             tokens.removeLast()
         }
 
-        let trimSet = CharacterSet(charactersIn: ":|-–—/• ")
         let result = tokens
             .joined(separator: " ")
-            .trimmingCharacters(in: trimSet)
+            .trimmingCharacters(in: titleTrimSet)
         return (result, slotHints.joined(separator: " "))
     }
 

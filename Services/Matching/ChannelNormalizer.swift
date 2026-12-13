@@ -28,6 +28,28 @@ enum ChannelNormalizer {
         (["de", "deu", "ger", "germany", "deutschland", "dach"], .de)
     ]
 
+    private static let compoundRegex = try! NSRegularExpression(
+        pattern: #"^\s*[\[\(]?([A-Za-z]{2,14})[\-\s_]([A-Za-z]{2,6})[\]\)]?\s*[:\|\-–—/]+\s*(.+)$"#
+    )
+    private static let simpleRegex = try! NSRegularExpression(
+        pattern: #"^\s*[\[\(]?([A-Za-z]{2,14})[\]\)]?\s*[:\|\-–—/]+\s*(.+)$"#
+    )
+    private static let parenRegex = try! NSRegularExpression(
+        pattern: #"\((4k|uhd|fhd|hd|sd|raw|hevc|vip|backup|60fps|50fps)\)"#,
+        options: .caseInsensitive
+    )
+    private static let nonAlphanumerics = CharacterSet.alphanumerics.inverted
+
+    private static let regionByToken: [String: BroadcastRegion] = {
+        var map: [String: BroadcastRegion] = [:]
+        for rule in regionPrefixRules {
+            for token in rule.tokens where map[token] == nil {
+                map[token] = rule.region
+            }
+        }
+        return map
+    }()
+
     static func cleanedNameOnly(from name: String, categoryName: String = "") -> String {
         let foldedCategory = categoryName
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
@@ -49,7 +71,11 @@ enum ChannelNormalizer {
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
             .lowercased()
 
-        let (extractedRegion, strippedName) = extractRegion(from: name, categoryFolded: foldedCategory)
+        let (extractedRegion, strippedName) = extractRegion(
+            from: name,
+            foldedName: foldedName,
+            categoryFolded: foldedCategory
+        )
         let effectiveRegion = if extractedRegion != .other {
             extractedRegion
         } else if let hintRegion {
@@ -58,10 +84,11 @@ enum ChannelNormalizer {
             BroadcastRegion.other
         }
 
-        let resolutionTier = detectResolution(in: foldedName)
-        let fpsHint = detectFPS(in: foldedName)
-        let isRaw = containsWord(foldedName, "raw") || containsWord(foldedName, "direct")
-        let isBackup = containsWord(foldedName, "backup") || containsWord(foldedName, "bk")
+        let nameWords = asciiWordSet(in: foldedName)
+        let resolutionTier = detectResolution(in: nameWords)
+        let fpsHint = detectFPS(in: foldedName, words: nameWords)
+        let isRaw = nameWords.contains("raw") || nameWords.contains("direct")
+        let isBackup = nameWords.contains("backup") || nameWords.contains("bk")
         let isEventChannel = PPVChannelClassifier.isPPVOrEventChannel(name: name, categoryName: categoryName)
         let cleanedName = cleanDisplayName(from: strippedName)
         let resolvedCleanedName = cleanedName.isEmpty ? name.trimmingCharacters(in: .whitespacesAndNewlines) : cleanedName
@@ -81,15 +108,15 @@ enum ChannelNormalizer {
 
     private static func extractRegion(
         from rawName: String,
+        foldedName: String? = nil,
         categoryFolded: String
     ) -> (BroadcastRegion, String) {
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fullRange = NSRange(trimmed.startIndex..., in: trimmed)
 
         // Try explicit compound tags first ("FR-SP:Canal+ Foot", "US-HD | ESPN") so
         // channels like "USA-ESPN-2" aren't misparsed as prefix "USA" + secondary "ESPN".
-        let compoundPattern = #"^\s*[\[\(]?([A-Za-z]{2,14})[\-\s_]([A-Za-z]{2,6})[\]\)]?\s*[:\|\-–—/]+\s*(.+)$"#
-        if let regex = try? NSRegularExpression(pattern: compoundPattern),
-           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+        if let match = compoundRegex.firstMatch(in: trimmed, range: fullRange),
            let prefixRange = Range(match.range(at: 1), in: trimmed),
            let secondaryRange = Range(match.range(at: 2), in: trimmed),
            let bodyRange = Range(match.range(at: 3), in: trimmed) {
@@ -103,9 +130,7 @@ enum ChannelNormalizer {
         }
 
         // Handles single tags with separators ("USA-ESPN-2", "UK-BT Sport 1", "ESP- Dazn 1").
-        let simplePattern = #"^\s*[\[\(]?([A-Za-z]{2,14})[\]\)]?\s*[:\|\-–—/]+\s*(.+)$"#
-        if let regex = try? NSRegularExpression(pattern: simplePattern),
-           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+        if let match = simpleRegex.firstMatch(in: trimmed, range: fullRange),
            let prefixRange = Range(match.range(at: 1), in: trimmed),
            let bodyRange = Range(match.range(at: 2), in: trimmed) {
             let prefix = String(trimmed[prefixRange]).lowercased()
@@ -115,9 +140,10 @@ enum ChannelNormalizer {
             }
         }
 
-        let words = trimmed
+        let resolvedFolded = foldedName ?? trimmed
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
             .lowercased()
+        let words = resolvedFolded
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
             .map(String.init)
 
@@ -125,9 +151,18 @@ enum ChannelNormalizer {
             return (matchedRegion, trimmed)
         }
 
-        for rule in regionPrefixRules {
-            for token in rule.tokens where containsTokenBoundary(categoryFolded, token: token) {
-                return (rule.region, trimmed)
+        if !categoryFolded.isEmpty {
+            let categoryWords = asciiWordSet(in: categoryFolded)
+            for rule in regionPrefixRules {
+                for token in rule.tokens {
+                    if token.contains(" ") {
+                        if containsBoundedPhrase(categoryFolded, phrase: token) {
+                            return (rule.region, trimmed)
+                        }
+                    } else if categoryWords.contains(token) {
+                        return (rule.region, trimmed)
+                    }
+                }
             }
         }
 
@@ -135,33 +170,30 @@ enum ChannelNormalizer {
     }
 
     private static func region(forToken token: String) -> BroadcastRegion? {
-        for rule in regionPrefixRules where rule.tokens.contains(token) {
-            return rule.region
-        }
-        return nil
+        regionByToken[token]
     }
 
-    private static func detectResolution(in foldedName: String) -> ResolutionTier {
-        if containsWord(foldedName, "4k") || containsWord(foldedName, "uhd") || containsWord(foldedName, "2160p") {
+    private static func detectResolution(in words: Set<String>) -> ResolutionTier {
+        if words.contains("4k") || words.contains("uhd") || words.contains("2160p") {
             return .uhd4K
         }
-        if containsWord(foldedName, "fhd") || containsWord(foldedName, "1080p") || containsWord(foldedName, "1080i") {
+        if words.contains("fhd") || words.contains("1080p") || words.contains("1080i") {
             return .fhd
         }
-        if containsWord(foldedName, "hd") || containsWord(foldedName, "720p") {
+        if words.contains("hd") || words.contains("720p") {
             return .hd
         }
-        if containsWord(foldedName, "sd") || containsWord(foldedName, "480p") {
+        if words.contains("sd") || words.contains("480p") {
             return .sd
         }
         return .unknown
     }
 
-    private static func detectFPS(in foldedName: String) -> Int? {
-        if foldedName.contains("60fps") || containsWord(foldedName, "60p") {
+    private static func detectFPS(in foldedName: String, words: Set<String>) -> Int? {
+        if foldedName.contains("60fps") || words.contains("60p") {
             return 60
         }
-        if foldedName.contains("50fps") || containsWord(foldedName, "50p") {
+        if foldedName.contains("50fps") || words.contains("50p") {
             return 50
         }
         return nil
@@ -174,24 +206,22 @@ enum ChannelNormalizer {
             .replacing("_", with: " ")
             .replacing("#", with: " ")
 
-        if let parenRegex = try? NSRegularExpression(pattern: #"\((4k|uhd|fhd|hd|sd|raw|hevc|vip|backup|60fps|50fps)\)"#, options: .caseInsensitive) {
-            working = parenRegex.stringByReplacingMatches(
-                in: working,
-                range: NSRange(working.startIndex..., in: working),
-                withTemplate: " "
-            )
-        }
+        working = parenRegex.stringByReplacingMatches(
+            in: working,
+            range: NSRange(working.startIndex..., in: working),
+            withTemplate: " "
+        )
 
         // Convert hyphen separators between words ("USA-ESPN-2", "Bein-Sports-1FR") to spaces while keeping "+"
         let normalizedHyphens = working.replacing("-", with: " ")
         var tokens = normalizedHyphens.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         tokens = tokens.filter { token in
-            let lowered = token.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            let lowered = token.lowercased().trimmingCharacters(in: nonAlphanumerics)
             return !noiseWords.contains(lowered)
         }
 
         while tokens.count > 1,
-              let last = tokens.last?.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted),
+              let last = tokens.last?.lowercased().trimmingCharacters(in: nonAlphanumerics),
               trailingRegionWords.contains(last) {
             tokens.removeLast()
         }
@@ -199,13 +229,57 @@ enum ChannelNormalizer {
         return tokens.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func containsWord(_ text: String, _ word: String) -> Bool {
-        containsTokenBoundary(text, token: word)
+    private static func isASCIIAlphaNum(_ byte: UInt8) -> Bool {
+        (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57)
     }
 
-    private static func containsTokenBoundary(_ text: String, token: String) -> Bool {
-        let escaped = NSRegularExpression.escapedPattern(for: token)
-        let pattern = "(?<![a-z0-9])\(escaped)(?![a-z0-9])"
-        return text.range(of: pattern, options: .regularExpression) != nil
+    private static func asciiWordSet(in foldedText: String) -> Set<String> {
+        var words = Set<String>()
+        let utf8 = foldedText.utf8
+        var index = utf8.startIndex
+        var wordStart: String.UTF8View.Index?
+
+        while index < utf8.endIndex {
+            if isASCIIAlphaNum(utf8[index]) {
+                if wordStart == nil {
+                    wordStart = index
+                }
+            } else if let start = wordStart {
+                words.insert(String(foldedText[start..<index]))
+                wordStart = nil
+            }
+            index = utf8.index(after: index)
+        }
+        if let start = wordStart {
+            words.insert(String(foldedText[start..<utf8.endIndex]))
+        }
+        return words
+    }
+
+    private static func containsBoundedPhrase(_ foldedText: String, phrase: String) -> Bool {
+        let utf8 = foldedText.utf8
+        var searchStart = foldedText.startIndex
+        while let range = foldedText.range(of: phrase, range: searchStart..<foldedText.endIndex) {
+            let lowerOK: Bool
+            if range.lowerBound == foldedText.startIndex {
+                lowerOK = true
+            } else {
+                let prevIndex = utf8.index(before: range.lowerBound)
+                lowerOK = !isASCIIAlphaNum(utf8[prevIndex])
+            }
+
+            let upperOK: Bool
+            if range.upperBound == foldedText.endIndex {
+                upperOK = true
+            } else {
+                upperOK = !isASCIIAlphaNum(utf8[range.upperBound])
+            }
+
+            if lowerOK && upperOK {
+                return true
+            }
+            searchStart = foldedText.index(after: range.lowerBound)
+        }
+        return false
     }
 }

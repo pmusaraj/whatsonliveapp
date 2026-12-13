@@ -66,12 +66,12 @@ final class ServerStore {
         return (normalizedURL, info)
     }
 
-    private struct RawCatalogCategory {
+    private struct RawCatalogCategory: Sendable {
         let id: String
         let name: String
     }
 
-    private struct RawCatalogChannel {
+    private struct RawCatalogChannel: Sendable {
         let streamID: Int
         let name: String
         let categoryID: String
@@ -79,6 +79,35 @@ final class ServerStore {
         let iconURL: String
         let directStreamURL: String
         let streamUserAgent: String
+        let isRadio: Bool
+        let languageHint: String
+    }
+
+    private struct PreparedCatalogCategory: Sendable {
+        let id: String
+        let name: String
+        let isSportsDetected: Bool
+        let isRadioDetected: Bool
+    }
+
+    private struct PreparedCatalogChannel: Sendable {
+        let streamID: Int
+        let name: String
+        let categoryID: String
+        let categoryName: String
+        let epgChannelID: String
+        let iconURL: String
+        let directStreamURL: String
+        let streamUserAgent: String
+        let languageHint: String
+        let isRadio: Bool
+        let normalized: NormalizedChannelInfo
+    }
+
+    private struct PreparedCatalog: Sendable {
+        let enableAllOnInitialM3U: Bool
+        let categories: [PreparedCatalogCategory]
+        let channels: [PreparedCatalogChannel]
     }
 
     func testAndSaveNewServer(
@@ -152,7 +181,7 @@ final class ServerStore {
             modelContext.insert(server)
             try modelContext.save()
             onServerSaved?(server.id)
-            try applyM3UPlaylist(playlist, to: server, modelContext: modelContext)
+            try await applyM3UPlaylist(playlist, to: server, modelContext: modelContext)
             return server
         }
     }
@@ -232,7 +261,7 @@ final class ServerStore {
             lastAutoCatalogFailureByServerID.removeValue(forKey: server.id)
             lastAutoEPGFailureByServerID.removeValue(forKey: server.id)
             onServerSaved?(server.id)
-            try applyM3UPlaylist(playlist, to: server, modelContext: modelContext)
+            try await applyM3UPlaylist(playlist, to: server, modelContext: modelContext)
         }
     }
 
@@ -290,10 +319,12 @@ final class ServerStore {
                         epgChannelID: $0.epgChannelID?.value ?? "",
                         iconURL: $0.streamIcon?.value ?? "",
                         directStreamURL: "",
-                        streamUserAgent: ""
+                        streamUserAgent: "",
+                        isRadio: $0.isRadioStream,
+                        languageHint: ""
                     )
                 }
-                try replaceCatalog(
+                try await replaceCatalog(
                     for: liveServer,
                     categories: rawCategories,
                     channels: rawChannels,
@@ -309,7 +340,7 @@ final class ServerStore {
                     liveServer.customEPGURL = detectedEPG
                 }
                 liveServer.accountStatus = "Active"
-                try applyM3UPlaylist(playlist, to: liveServer, modelContext: modelContext)
+                try await applyM3UPlaylist(playlist, to: liveServer, modelContext: modelContext)
             }
             lastAutoCatalogFailureByServerID.removeValue(forKey: serverID)
         } catch {
@@ -322,7 +353,7 @@ final class ServerStore {
         _ playlist: M3UPlaylist,
         to server: XtreamServer,
         modelContext: ModelContext
-    ) throws {
+    ) async throws {
         var seenGroups = Set<String>()
         var categories: [RawCatalogCategory] = []
         var channels: [RawCatalogChannel] = []
@@ -341,12 +372,14 @@ final class ServerStore {
                     epgChannelID: entry.tvgID,
                     iconURL: entry.tvgLogo,
                     directStreamURL: entry.streamURL,
-                    streamUserAgent: entry.userAgent
+                    streamUserAgent: entry.userAgent,
+                    isRadio: entry.isRadio,
+                    languageHint: entry.language
                 )
             )
         }
 
-        try replaceCatalog(
+        try await replaceCatalog(
             for: server,
             categories: categories,
             channels: channels,
@@ -361,7 +394,7 @@ final class ServerStore {
         channels rawChannels: [RawCatalogChannel],
         autoEnableAllIfNoSports: Bool,
         modelContext: ModelContext
-    ) throws {
+    ) async throws {
         let serverID = server.id
         let existingCategoriesDescriptor = FetchDescriptor<LiveCategory>(
             predicate: #Predicate { $0.serverID == serverID }
@@ -377,34 +410,95 @@ final class ServerStore {
         }
         let existingEnabledByCategoryID = existingCategoriesByID.mapValues(\.isEnabled)
         let syncedEnabledCategories = pendingSyncedEnabledCategoryIDs.removeValue(forKey: serverID)
-
         let isInitialSync = existingEnabledByCategoryID.isEmpty && syncedEnabledCategories == nil
-        let anySportsDetected = rawCategories.contains {
-            SportsCategoryDetector.isSportsOrTargetBroadcastCategory($0.name)
-        }
-        let enableAllOnInitialM3U = autoEnableAllIfNoSports && isInitialSync && !anySportsDetected
 
-        var seenCategoryIDs = Set<String>()
-        var categoryNameByID: [String: String] = [:]
-        for item in rawCategories {
-            guard seenCategoryIDs.insert(item.id).inserted else { continue }
-            categoryNameByID[item.id] = item.name
-            let detectedSports = SportsCategoryDetector.isSportsOrTargetBroadcastCategory(item.name)
+        let prepared = await Task.detached(priority: .utility) {
+            let anySportsDetected = rawCategories.contains {
+                SportsCategoryDetector.isSportsOrTargetBroadcastCategory($0.name)
+            }
+            let enableAllOnInitialM3U = autoEnableAllIfNoSports && isInitialSync && !anySportsDetected
+
+            var seenCategoryIDs = Set<String>()
+            var categoryNameByID: [String: String] = [:]
+            var radioCategoryIDs = Set<String>()
+            var preparedCategories: [PreparedCatalogCategory] = []
+            preparedCategories.reserveCapacity(rawCategories.count)
+
+            for item in rawCategories {
+                guard seenCategoryIDs.insert(item.id).inserted else { continue }
+                categoryNameByID[item.id] = item.name
+                let detectedSports = SportsCategoryDetector.isSportsOrTargetBroadcastCategory(item.name)
+                let detectedRadio = SportsCategoryDetector.isRadioCategory(item.name)
+                if detectedRadio {
+                    radioCategoryIDs.insert(item.id)
+                }
+                preparedCategories.append(
+                    PreparedCatalogCategory(
+                        id: item.id,
+                        name: item.name,
+                        isSportsDetected: detectedSports,
+                        isRadioDetected: detectedRadio
+                    )
+                )
+            }
+
+            var insertedStreamIDs = Set<Int>()
+            var preparedChannels: [PreparedCatalogChannel] = []
+            preparedChannels.reserveCapacity(rawChannels.count)
+
+            for item in rawChannels {
+                guard insertedStreamIDs.insert(item.streamID).inserted else { continue }
+                let catName = categoryNameByID[item.categoryID] ?? ""
+                let normalized = ChannelNormalizer.normalize(
+                    name: item.name,
+                    categoryName: catName
+                )
+                let effectiveIsRadio = item.isRadio
+                    || radioCategoryIDs.contains(item.categoryID)
+                    || SportsCategoryDetector.isAudioStreamURL(item.directStreamURL)
+
+                preparedChannels.append(
+                    PreparedCatalogChannel(
+                        streamID: item.streamID,
+                        name: item.name,
+                        categoryID: item.categoryID,
+                        categoryName: catName,
+                        epgChannelID: item.epgChannelID,
+                        iconURL: item.iconURL,
+                        directStreamURL: item.directStreamURL,
+                        streamUserAgent: item.streamUserAgent,
+                        languageHint: item.languageHint,
+                        isRadio: effectiveIsRadio,
+                        normalized: normalized
+                    )
+                )
+            }
+
+            return PreparedCatalog(
+                enableAllOnInitialM3U: enableAllOnInitialM3U,
+                categories: preparedCategories,
+                channels: preparedChannels
+            )
+        }.value
+
+        for item in prepared.categories {
             let wasEnabled = existingEnabledByCategoryID[item.id]
-            let isEnabled = enableAllOnInitialM3U
+            let isEnabled = prepared.enableAllOnInitialM3U
                 ? true
-                : (syncedEnabledCategories.map { $0.contains(item.id) } ?? (wasEnabled ?? detectedSports))
+                : (syncedEnabledCategories.map { $0.contains(item.id) } ?? (wasEnabled ?? item.isSportsDetected))
             if let existingCategory = existingCategoriesByID.removeValue(forKey: item.id) {
-                existingCategory.name = item.name
-                existingCategory.isSportsDetected = detectedSports
-                existingCategory.isEnabled = isEnabled
+                if existingCategory.name != item.name { existingCategory.name = item.name }
+                if existingCategory.isSportsDetected != item.isSportsDetected { existingCategory.isSportsDetected = item.isSportsDetected }
+                if existingCategory.isRadioDetected != item.isRadioDetected { existingCategory.isRadioDetected = item.isRadioDetected }
+                if existingCategory.isEnabled != isEnabled { existingCategory.isEnabled = isEnabled }
             } else {
                 let category = LiveCategory(
                     serverID: serverID,
                     categoryID: item.id,
                     name: item.name,
-                    isSportsDetected: detectedSports,
-                    isEnabled: isEnabled
+                    isSportsDetected: item.isSportsDetected,
+                    isEnabled: isEnabled,
+                    isRadioDetected: item.isRadioDetected
                 )
                 modelContext.insert(category)
             }
@@ -442,37 +536,39 @@ final class ServerStore {
             uniquingKeysWith: { first, _ in first }
         )
 
-        var insertedStreamIDs = Set<Int>()
-        for item in rawChannels {
-            guard insertedStreamIDs.insert(item.streamID).inserted else { continue }
-            let catName = categoryNameByID[item.categoryID] ?? ""
-            let normalized = ChannelNormalizer.normalize(
-                name: item.name,
-                categoryName: catName
-            )
+        for (index, item) in prepared.channels.enumerated() {
+            if index > 0 && index.isMultiple(of: 1000) {
+                await Task.yield()
+            }
+
             let isFavorite = favoriteStreamIDs.contains(item.streamID)
             let resolvedEPGID = resolvedEPGIDByStreamID[item.streamID] ?? ""
             let lastWatchedAt = lastWatchedAtByStreamID[item.streamID]
+            let normalized = item.normalized
+            let regionRaw = normalized.region.rawValue
+            let resolutionTierRaw = normalized.resolutionTier.rawValue
 
             if let existingChannel = existingChannelsByStreamID.removeValue(forKey: item.streamID) {
-                existingChannel.name = item.name
-                existingChannel.normalizedName = normalized.cleanedName
-                existingChannel.canonicalNetworkID = normalized.canonicalNetworkID
-                existingChannel.regionRaw = normalized.region.rawValue
-                existingChannel.resolutionTierRaw = normalized.resolutionTier.rawValue
-                existingChannel.fpsHint = normalized.fpsHint
-                existingChannel.isRaw = normalized.isRaw
-                existingChannel.isBackup = normalized.isBackup
-                existingChannel.isEventChannel = normalized.isEventChannel
-                existingChannel.categoryID = item.categoryID
-                existingChannel.categoryName = catName
-                existingChannel.epgChannelID = item.epgChannelID
-                existingChannel.iconURL = item.iconURL
-                existingChannel.isFavorite = isFavorite
-                existingChannel.directStreamURL = item.directStreamURL
-                existingChannel.streamUserAgent = item.streamUserAgent
-                existingChannel.resolvedEPGChannelID = resolvedEPGID
-                existingChannel.lastWatchedAt = lastWatchedAt
+                if existingChannel.name != item.name { existingChannel.name = item.name }
+                if existingChannel.normalizedName != normalized.cleanedName { existingChannel.normalizedName = normalized.cleanedName }
+                if existingChannel.canonicalNetworkID != normalized.canonicalNetworkID { existingChannel.canonicalNetworkID = normalized.canonicalNetworkID }
+                if existingChannel.regionRaw != regionRaw { existingChannel.regionRaw = regionRaw }
+                if existingChannel.resolutionTierRaw != resolutionTierRaw { existingChannel.resolutionTierRaw = resolutionTierRaw }
+                if existingChannel.fpsHint != normalized.fpsHint { existingChannel.fpsHint = normalized.fpsHint }
+                if existingChannel.isRaw != normalized.isRaw { existingChannel.isRaw = normalized.isRaw }
+                if existingChannel.isBackup != normalized.isBackup { existingChannel.isBackup = normalized.isBackup }
+                if existingChannel.isEventChannel != normalized.isEventChannel { existingChannel.isEventChannel = normalized.isEventChannel }
+                if existingChannel.categoryID != item.categoryID { existingChannel.categoryID = item.categoryID }
+                if existingChannel.categoryName != item.categoryName { existingChannel.categoryName = item.categoryName }
+                if existingChannel.epgChannelID != item.epgChannelID { existingChannel.epgChannelID = item.epgChannelID }
+                if existingChannel.iconURL != item.iconURL { existingChannel.iconURL = item.iconURL }
+                if existingChannel.isFavorite != isFavorite { existingChannel.isFavorite = isFavorite }
+                if existingChannel.directStreamURL != item.directStreamURL { existingChannel.directStreamURL = item.directStreamURL }
+                if existingChannel.streamUserAgent != item.streamUserAgent { existingChannel.streamUserAgent = item.streamUserAgent }
+                if existingChannel.resolvedEPGChannelID != resolvedEPGID { existingChannel.resolvedEPGChannelID = resolvedEPGID }
+                if existingChannel.lastWatchedAt != lastWatchedAt { existingChannel.lastWatchedAt = lastWatchedAt }
+                if existingChannel.isRadio != item.isRadio { existingChannel.isRadio = item.isRadio }
+                if existingChannel.languageHint != item.languageHint { existingChannel.languageHint = item.languageHint }
             } else {
                 let channel = LiveChannel(
                     serverID: serverID,
@@ -487,14 +583,16 @@ final class ServerStore {
                     isBackup: normalized.isBackup,
                     isEventChannel: normalized.isEventChannel,
                     categoryID: item.categoryID,
-                    categoryName: catName,
+                    categoryName: item.categoryName,
                     epgChannelID: item.epgChannelID,
                     iconURL: item.iconURL,
                     isFavorite: isFavorite,
                     directStreamURL: item.directStreamURL,
                     streamUserAgent: item.streamUserAgent,
                     resolvedEPGChannelID: resolvedEPGID,
-                    lastWatchedAt: lastWatchedAt
+                    lastWatchedAt: lastWatchedAt,
+                    isRadio: item.isRadio,
+                    languageHint: item.languageHint
                 )
                 modelContext.insert(channel)
             }
@@ -503,7 +601,8 @@ final class ServerStore {
             modelContext.delete(staleChannel)
         }
 
-        server.lastSyncedAt = .now
+        guard let liveServer = fetchServer(id: serverID, modelContext: modelContext) else { return }
+        liveServer.lastSyncedAt = .now
         try modelContext.save()
         catalogRevision += 1
         matchingRevision += 1
@@ -543,9 +642,10 @@ final class ServerStore {
     }
 
     func toggleFavorite(channelID: String, modelContext: ModelContext) {
-        let descriptor = FetchDescriptor<LiveChannel>(
+        var descriptor = FetchDescriptor<LiveChannel>(
             predicate: #Predicate { $0.id == channelID }
         )
+        descriptor.fetchLimit = 1
         guard let channel = try? modelContext.fetch(descriptor).first else { return }
         channel.isFavorite.toggle()
         try? modelContext.save()
@@ -603,39 +703,225 @@ final class ServerStore {
         recentRevision += 1
     }
 
-    func reNormalizeStoredData(modelContext: ModelContext, enableNewlyDetectedCategories: Bool) {
+    func backfillRadioMetadata(modelContext: ModelContext, notifyChanges: Bool = true) async {
+        struct RadioCategoryInput: Sendable {
+            let id: String
+            let name: String
+            let isRadioDetected: Bool
+        }
+        struct RadioChannelInput: Sendable {
+            let id: String
+            let categoryName: String
+            let directStreamURL: String
+        }
+
         let categories = (try? modelContext.fetch(FetchDescriptor<LiveCategory>())) ?? []
+        let channels = (try? modelContext.fetch(
+            FetchDescriptor<LiveChannel>(predicate: #Predicate { $0.isRadio == false })
+        )) ?? []
+
+        let categoryInputs = categories.map {
+            RadioCategoryInput(id: $0.id, name: $0.name, isRadioDetected: $0.isRadioDetected)
+        }
+        let channelInputs = channels.map {
+            RadioChannelInput(id: $0.id, categoryName: $0.categoryName, directStreamURL: $0.directStreamURL)
+        }
+
+        let (changedCategories, newlyRadioChannelIDs) = await Task.detached(priority: .utility) {
+            var categoryDiffs: [String: Bool] = [:]
+            for item in categoryInputs {
+                let detectedRadio = SportsCategoryDetector.isRadioCategory(item.name)
+                if item.isRadioDetected != detectedRadio {
+                    categoryDiffs[item.id] = detectedRadio
+                }
+            }
+
+            var radioChannelIDs = Set<String>()
+            for item in channelInputs {
+                if SportsCategoryDetector.isRadioCategory(item.categoryName)
+                    || SportsCategoryDetector.isAudioStreamURL(item.directStreamURL) {
+                    radioChannelIDs.insert(item.id)
+                }
+            }
+            return (categoryDiffs, radioChannelIDs)
+        }.value
+
+        guard !changedCategories.isEmpty || !newlyRadioChannelIDs.isEmpty else { return }
+
         for category in categories {
-            let detected = SportsCategoryDetector.isSportsOrTargetBroadcastCategory(category.name)
-            category.isSportsDetected = detected
-            if enableNewlyDetectedCategories && detected && !category.isEnabled {
-                category.isEnabled = true
+            if let detectedRadio = changedCategories[category.id], category.isRadioDetected != detectedRadio {
+                category.isRadioDetected = detectedRadio
+            }
+        }
+        for channel in channels where newlyRadioChannelIDs.contains(channel.id) {
+            if !channel.isRadio {
+                channel.isRadio = true
             }
         }
 
-        let channels = (try? modelContext.fetch(FetchDescriptor<LiveChannel>())) ?? []
-        for channel in channels {
-            let normalized = ChannelNormalizer.normalize(
-                name: channel.name,
-                categoryName: channel.categoryName
-            )
-            channel.normalizedName = normalized.cleanedName
-            channel.canonicalNetworkID = normalized.canonicalNetworkID
-            channel.regionRaw = normalized.region.rawValue
-            channel.resolutionTierRaw = normalized.resolutionTier.rawValue
-            channel.fpsHint = normalized.fpsHint
-            channel.isRaw = normalized.isRaw
-            channel.isBackup = normalized.isBackup
-            channel.isEventChannel = normalized.isEventChannel
+        try? modelContext.save()
+        if notifyChanges {
+            catalogRevision += 1
+            matchingRevision += 1
+        }
+    }
+
+    func reNormalizeStoredData(
+        modelContext: ModelContext,
+        enableNewlyDetectedCategories: Bool,
+        notifyChanges: Bool = true
+    ) async {
+        struct StoredCategoryInput: Sendable {
+            let id: String
+            let name: String
+            let isSportsDetected: Bool
+            let isRadioDetected: Bool
+            let isEnabled: Bool
+        }
+        struct StoredChannelInput: Sendable {
+            let id: String
+            let name: String
+            let categoryName: String
+            let directStreamURL: String
+            let normalizedName: String
+            let canonicalNetworkID: String?
+            let regionRaw: String
+            let resolutionTierRaw: Int
+            let fpsHint: Int?
+            let isRaw: Bool
+            let isBackup: Bool
+            let isEventChannel: Bool
+            let isRadio: Bool
+        }
+        struct CategoryDiff: Sendable {
+            let id: String
+            let isSportsDetected: Bool
+            let isRadioDetected: Bool
+            let isEnabled: Bool
+        }
+        struct ChannelDiff: Sendable {
+            let id: String
+            let normalized: NormalizedChannelInfo
+            let shouldMarkRadio: Bool
         }
 
-        try? modelContext.save()
-        catalogRevision += 1
-        matchingRevision += 1
+        let categories = (try? modelContext.fetch(FetchDescriptor<LiveCategory>())) ?? []
+        let channels = (try? modelContext.fetch(FetchDescriptor<LiveChannel>())) ?? []
+
+        let categoryInputs = categories.map {
+            StoredCategoryInput(
+                id: $0.id,
+                name: $0.name,
+                isSportsDetected: $0.isSportsDetected,
+                isRadioDetected: $0.isRadioDetected,
+                isEnabled: $0.isEnabled
+            )
+        }
+        let channelInputs = channels.map {
+            StoredChannelInput(
+                id: $0.id,
+                name: $0.name,
+                categoryName: $0.categoryName,
+                directStreamURL: $0.directStreamURL,
+                normalizedName: $0.normalizedName,
+                canonicalNetworkID: $0.canonicalNetworkID,
+                regionRaw: $0.regionRaw,
+                resolutionTierRaw: $0.resolutionTierRaw,
+                fpsHint: $0.fpsHint,
+                isRaw: $0.isRaw,
+                isBackup: $0.isBackup,
+                isEventChannel: $0.isEventChannel,
+                isRadio: $0.isRadio
+            )
+        }
+
+        let (catDiffs, chanDiffs) = await Task.detached(priority: .utility) {
+            var categoryDiffs: [String: CategoryDiff] = [:]
+            for item in categoryInputs {
+                let detected = SportsCategoryDetector.isSportsOrTargetBroadcastCategory(item.name)
+                let detectedRadio = SportsCategoryDetector.isRadioCategory(item.name)
+                let nextEnabled = (enableNewlyDetectedCategories && detected) ? true : item.isEnabled
+                if item.isSportsDetected != detected || item.isRadioDetected != detectedRadio || item.isEnabled != nextEnabled {
+                    categoryDiffs[item.id] = CategoryDiff(
+                        id: item.id,
+                        isSportsDetected: detected,
+                        isRadioDetected: detectedRadio,
+                        isEnabled: nextEnabled
+                    )
+                }
+            }
+
+            var channelDiffs: [String: ChannelDiff] = [:]
+            for item in channelInputs {
+                let normalized = ChannelNormalizer.normalize(
+                    name: item.name,
+                    categoryName: item.categoryName
+                )
+                let shouldMarkRadio = !item.isRadio && (
+                    SportsCategoryDetector.isRadioCategory(item.categoryName)
+                        || SportsCategoryDetector.isAudioStreamURL(item.directStreamURL)
+                )
+                let changed = item.normalizedName != normalized.cleanedName
+                    || item.canonicalNetworkID != normalized.canonicalNetworkID
+                    || item.regionRaw != normalized.region.rawValue
+                    || item.resolutionTierRaw != normalized.resolutionTier.rawValue
+                    || item.fpsHint != normalized.fpsHint
+                    || item.isRaw != normalized.isRaw
+                    || item.isBackup != normalized.isBackup
+                    || item.isEventChannel != normalized.isEventChannel
+                    || shouldMarkRadio
+                if changed {
+                    channelDiffs[item.id] = ChannelDiff(
+                        id: item.id,
+                        normalized: normalized,
+                        shouldMarkRadio: shouldMarkRadio
+                    )
+                }
+            }
+            return (categoryDiffs, channelDiffs)
+        }.value
+
+        let didChange = !catDiffs.isEmpty || !chanDiffs.isEmpty
+        if didChange {
+            for category in categories {
+                guard let diff = catDiffs[category.id] else { continue }
+                if category.isSportsDetected != diff.isSportsDetected { category.isSportsDetected = diff.isSportsDetected }
+                if category.isRadioDetected != diff.isRadioDetected { category.isRadioDetected = diff.isRadioDetected }
+                if category.isEnabled != diff.isEnabled { category.isEnabled = diff.isEnabled }
+            }
+
+            for channel in channels {
+                guard let diff = chanDiffs[channel.id] else { continue }
+                let normalized = diff.normalized
+                if channel.normalizedName != normalized.cleanedName { channel.normalizedName = normalized.cleanedName }
+                if channel.canonicalNetworkID != normalized.canonicalNetworkID { channel.canonicalNetworkID = normalized.canonicalNetworkID }
+                if channel.regionRaw != normalized.region.rawValue { channel.regionRaw = normalized.region.rawValue }
+                if channel.resolutionTierRaw != normalized.resolutionTier.rawValue { channel.resolutionTierRaw = normalized.resolutionTier.rawValue }
+                if channel.fpsHint != normalized.fpsHint { channel.fpsHint = normalized.fpsHint }
+                if channel.isRaw != normalized.isRaw { channel.isRaw = normalized.isRaw }
+                if channel.isBackup != normalized.isBackup { channel.isBackup = normalized.isBackup }
+                if channel.isEventChannel != normalized.isEventChannel { channel.isEventChannel = normalized.isEventChannel }
+                if diff.shouldMarkRadio && !channel.isRadio { channel.isRadio = true }
+            }
+
+            try? modelContext.save()
+        }
+        if notifyChanges {
+            catalogRevision += 1
+            matchingRevision += 1
+        }
     }
 
     @discardableResult
     func syncEPG(for server: XtreamServer, modelContext: ModelContext) async throws -> Int {
+        struct EPGTargetChannelInput: Sendable {
+            let id: String
+            let epgChannelID: String
+            let normalizedName: String
+            let canonicalNetworkID: String?
+            let region: BroadcastRegion
+        }
+
         let serverID = server.id
         guard !epgSyncingServerIDs.contains(serverID) else { return 0 }
 
@@ -669,41 +955,59 @@ final class ServerStore {
         )
         let serverChannels = (try? modelContext.fetch(channelDescriptor)) ?? []
 
-        var allowedChannelIDs = Set<String>()
-        var channelTargets: [XMLTVChannelTarget] = []
+        var eligibleInputs: [EPGTargetChannelInput] = []
+        eligibleInputs.reserveCapacity(serverChannels.count)
         for channel in serverChannels {
             let isEligible = categories.isEmpty || channel.isFavorite || channel.lastWatchedAt != nil || enabledCategoryIDs.contains(channel.categoryID)
             guard isEligible else { continue }
-
-            let stripped = HeyWhatsOnClient.stripProviderPrefix(from: channel.epgChannelID)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            if !stripped.isEmpty {
-                allowedChannelIDs.insert(stripped)
-            }
-
-            let aliasID = NetworkAliasRegistry.resolveXMLTVChannelID(
-                cleanedName: channel.normalizedName,
-                region: channel.region
-            )
-            if let aliasID, !aliasID.isEmpty {
-                allowedChannelIDs.insert(aliasID)
-            }
-
-            channelTargets.append(
-                XMLTVChannelTarget(
-                    channelID: channel.id,
+            eligibleInputs.append(
+                EPGTargetChannelInput(
+                    id: channel.id,
+                    epgChannelID: channel.epgChannelID,
                     normalizedName: channel.normalizedName,
-                    canonicalNetworkID: channel.canonicalNetworkID ?? NetworkAliasRegistry.resolve(
-                        cleanedName: channel.normalizedName,
-                        region: channel.region
-                    ),
-                    region: channel.region,
-                    strippedEPGID: stripped,
-                    aliasXMLTVID: aliasID
+                    canonicalNetworkID: channel.canonicalNetworkID,
+                    region: channel.region
                 )
             )
         }
+
+        let (allowedChannelIDs, channelTargets) = await Task.detached(priority: .utility) {
+            var allowed = Set<String>()
+            var targets: [XMLTVChannelTarget] = []
+            targets.reserveCapacity(eligibleInputs.count)
+
+            for channel in eligibleInputs {
+                let stripped = HeyWhatsOnClient.stripProviderPrefix(from: channel.epgChannelID)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if !stripped.isEmpty {
+                    allowed.insert(stripped)
+                }
+
+                let aliasID = NetworkAliasRegistry.resolveXMLTVChannelID(
+                    cleanedName: channel.normalizedName,
+                    region: channel.region
+                )
+                if let aliasID, !aliasID.isEmpty {
+                    allowed.insert(aliasID)
+                }
+
+                targets.append(
+                    XMLTVChannelTarget(
+                        channelID: channel.id,
+                        normalizedName: channel.normalizedName,
+                        canonicalNetworkID: channel.canonicalNetworkID ?? NetworkAliasRegistry.resolve(
+                            cleanedName: channel.normalizedName,
+                            region: channel.region
+                        ),
+                        region: channel.region,
+                        strippedEPGID: stripped,
+                        aliasXMLTVID: aliasID
+                    )
+                )
+            }
+            return (allowed, targets)
+        }.value
 
         epgSyncingServerIDs.insert(serverID)
         defer { epgSyncingServerIDs.remove(serverID) }
@@ -725,18 +1029,18 @@ final class ServerStore {
                 offsetMinutes: offsetMinutes
             )
 
-            guard let liveServer = fetchServer(id: serverID, modelContext: modelContext) else { return 0 }
+            guard fetchServer(id: serverID, modelContext: modelContext) != nil else { return 0 }
 
-            let existingDescriptor = FetchDescriptor<EPGProgram>(
-                predicate: #Predicate { $0.serverID == serverID }
+            try modelContext.delete(
+                model: EPGProgram.self,
+                where: #Predicate { $0.serverID == serverID }
             )
-            if let existing = try? modelContext.fetch(existingDescriptor) {
-                for row in existing {
-                    modelContext.delete(row)
-                }
-            }
+            try modelContext.save()
 
-            for snapshot in parseResult.programs {
+            for (index, snapshot) in parseResult.programs.enumerated() {
+                if index > 0 && index.isMultiple(of: 1000) {
+                    await Task.yield()
+                }
                 let record = EPGProgram(
                     id: snapshot.id,
                     serverID: snapshot.serverID,
@@ -754,9 +1058,13 @@ final class ServerStore {
                 FetchDescriptor<LiveChannel>(predicate: #Predicate { $0.serverID == serverID })
             )) ?? []
             for channel in liveChannels {
-                channel.resolvedEPGChannelID = parseResult.matchedEPGIDByChannelID[channel.id] ?? ""
+                let nextResolvedID = parseResult.matchedEPGIDByChannelID[channel.id] ?? ""
+                if channel.resolvedEPGChannelID != nextResolvedID {
+                    channel.resolvedEPGChannelID = nextResolvedID
+                }
             }
 
+            guard let liveServer = fetchServer(id: serverID, modelContext: modelContext) else { return 0 }
             liveServer.lastEPGSyncedAt = .now
             try modelContext.save()
             lastAutoEPGFailureByServerID.removeValue(forKey: serverID)
@@ -864,18 +1172,10 @@ final class ServerStore {
         let serverID = server.id
         lastAutoCatalogFailureByServerID.removeValue(forKey: serverID)
         lastAutoEPGFailureByServerID.removeValue(forKey: serverID)
-        if let categories = try? modelContext.fetch(FetchDescriptor<LiveCategory>(predicate: #Predicate { $0.serverID == serverID })) {
-            categories.forEach { modelContext.delete($0) }
-        }
-        if let channels = try? modelContext.fetch(FetchDescriptor<LiveChannel>(predicate: #Predicate { $0.serverID == serverID })) {
-            channels.forEach { modelContext.delete($0) }
-        }
-        if let programs = try? modelContext.fetch(FetchDescriptor<EPGProgram>(predicate: #Predicate { $0.serverID == serverID })) {
-            programs.forEach { modelContext.delete($0) }
-        }
-        if let overrides = try? modelContext.fetch(FetchDescriptor<ChannelOverride>(predicate: #Predicate { $0.serverID == serverID })) {
-            overrides.forEach { modelContext.delete($0) }
-        }
+        try? modelContext.delete(model: LiveCategory.self, where: #Predicate { $0.serverID == serverID })
+        try? modelContext.delete(model: LiveChannel.self, where: #Predicate { $0.serverID == serverID })
+        try? modelContext.delete(model: EPGProgram.self, where: #Predicate { $0.serverID == serverID })
+        try? modelContext.delete(model: ChannelOverride.self, where: #Predicate { $0.serverID == serverID })
         modelContext.delete(server)
         try? modelContext.save()
         catalogRevision += 1
@@ -925,7 +1225,9 @@ final class ServerStore {
         matchingRevision += 1
     }
 
-    func matchingInputs(modelContext: ModelContext) -> (channels: [LiveChannelSnapshot], serversByID: [UUID: ServerSummary]) {
+    func matchingInputsBundle(
+        modelContext: ModelContext
+    ) -> (tvChannels: [LiveChannelSnapshot], radioChannels: [LiveChannelSnapshot], serversByID: [UUID: ServerSummary]) {
         let servers = (try? modelContext.fetch(FetchDescriptor<XtreamServer>())) ?? []
         let categories = (try? modelContext.fetch(FetchDescriptor<LiveCategory>())) ?? []
         let channels = (try? modelContext.fetch(FetchDescriptor<LiveChannel>())) ?? []
@@ -934,6 +1236,71 @@ final class ServerStore {
         let serversByID = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0.toSummary()) })
         let enabledCategoryKeys = Set(
             categories.filter(\.isEnabled).map { "\($0.serverID.uuidString):\($0.categoryID)" }
+        )
+        let radioCategoryKeys = Set(
+            categories.filter(\.isRadioDetected).map { "\($0.serverID.uuidString):\($0.categoryID)" }
+        )
+        let serversWithCategoryList = Set(categories.map(\.serverID))
+        let overridesByID = Dictionary(uniqueKeysWithValues: overrides.map { ($0.id, $0) })
+
+        var tvChannels: [LiveChannelSnapshot] = []
+        var radioChannels: [LiveChannelSnapshot] = []
+        tvChannels.reserveCapacity(channels.count)
+        radioChannels.reserveCapacity(channels.count)
+
+        for channel in channels {
+            let override = overridesByID[channel.id]
+            if override?.isHidden == true {
+                continue
+            }
+
+            let isTVEligible: Bool
+            let isRadioEligible: Bool
+            if serversWithCategoryList.contains(channel.serverID) {
+                let categoryKey = "\(channel.serverID.uuidString):\(channel.categoryID)"
+                isTVEligible = enabledCategoryKeys.contains(categoryKey)
+                isRadioEligible = isTVEligible || channel.isRadio || radioCategoryKeys.contains(categoryKey)
+            } else {
+                isTVEligible = true
+                isRadioEligible = true
+            }
+
+            guard isTVEligible || isRadioEligible else { continue }
+            let snapshot = channel.toSnapshot(override: override)
+            if isTVEligible {
+                tvChannels.append(snapshot)
+            }
+            if isRadioEligible {
+                radioChannels.append(snapshot)
+            }
+        }
+
+        return (tvChannels, radioChannels, serversByID)
+    }
+
+    func matchingInputs(modelContext: ModelContext) -> (channels: [LiveChannelSnapshot], serversByID: [UUID: ServerSummary]) {
+        buildMatchingInputs(modelContext: modelContext, includeRadioCategories: false)
+    }
+
+    func radioMatchingInputs(modelContext: ModelContext) -> (channels: [LiveChannelSnapshot], serversByID: [UUID: ServerSummary]) {
+        buildMatchingInputs(modelContext: modelContext, includeRadioCategories: true)
+    }
+
+    private func buildMatchingInputs(
+        modelContext: ModelContext,
+        includeRadioCategories: Bool
+    ) -> (channels: [LiveChannelSnapshot], serversByID: [UUID: ServerSummary]) {
+        let servers = (try? modelContext.fetch(FetchDescriptor<XtreamServer>())) ?? []
+        let categories = (try? modelContext.fetch(FetchDescriptor<LiveCategory>())) ?? []
+        let channels = (try? modelContext.fetch(FetchDescriptor<LiveChannel>())) ?? []
+        let overrides = (try? modelContext.fetch(FetchDescriptor<ChannelOverride>())) ?? []
+
+        let serversByID = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0.toSummary()) })
+        let enabledCategoryKeys = Set(
+            categories.filter(\.isEnabled).map { "\($0.serverID.uuidString):\($0.categoryID)" }
+        )
+        let radioCategoryKeys = Set(
+            categories.filter(\.isRadioDetected).map { "\($0.serverID.uuidString):\($0.categoryID)" }
         )
         let serversWithCategoryList = Set(categories.map(\.serverID))
         let overridesByID = Dictionary(uniqueKeysWithValues: overrides.map { ($0.id, $0) })
@@ -944,7 +1311,9 @@ final class ServerStore {
             }
             if serversWithCategoryList.contains(channel.serverID) {
                 let categoryKey = "\(channel.serverID.uuidString):\(channel.categoryID)"
-                guard enabledCategoryKeys.contains(categoryKey) else {
+                let categoryEnabled = enabledCategoryKeys.contains(categoryKey)
+                let radioEligible = includeRadioCategories && (channel.isRadio || radioCategoryKeys.contains(categoryKey))
+                guard categoryEnabled || radioEligible else {
                     return nil
                 }
             }

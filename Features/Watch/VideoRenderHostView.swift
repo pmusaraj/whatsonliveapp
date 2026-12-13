@@ -41,9 +41,11 @@ final class VideoRenderHostView: UIView {
     }
 
     func detachHost() {
-        targetRenderView = nil
+        let detachCallback = onWillDetachFromWindow
         onAttachedToWindow = nil
         onWillDetachFromWindow = nil
+        targetRenderView = nil
+        detachCallback?(self)
     }
 
     override func willMove(toWindow newWindow: UIWindow?) {

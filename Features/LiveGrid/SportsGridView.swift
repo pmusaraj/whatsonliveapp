@@ -6,11 +6,17 @@ struct SportsGridView: View {
     @Environment(AppStore.self) private var appStore
     @Environment(ServerStore.self) private var serverStore
     @Environment(SportsGridStore.self) private var sportsGridStore
+    @Environment(RadioGridStore.self) private var radioGridStore
 
     @Query private var servers: [XtreamServer]
 
     @State private var searchText = ""
     @State private var showingAddServer = false
+    @State private var upcomingExpandedOverride: Bool?
+
+    static func defaultUpcomingCollapsed(liveEventCount: Int) -> Bool {
+        liveEventCount >= 2
+    }
 
     var body: some View {
         #if os(tvOS)
@@ -37,42 +43,23 @@ struct SportsGridView: View {
 
         return TimelineView(.everyMinute) { context in
                 let now = context.date
-                let editorsPicksCount = sportsGridStore.editorsPicksCount(
-                    at: now,
-                    watchableOnly: appStore.watchableOnly
-                )
-                let allEventsCount = sportsGridStore.allVisibleEventsCount(
-                    at: now,
-                    watchableOnly: appStore.watchableOnly
-                )
-                let allLiveCount = sportsGridStore.liveNowEvents(
-                    at: now,
-                    filter: .all,
-                    watchableOnly: appStore.watchableOnly,
-                    searchText: ""
-                ).count
-                let sportCounts = sportsGridStore.sportFilterCounts(
-                    at: now,
-                    watchableOnly: appStore.watchableOnly
-                )
-                let liveEvents = sportsGridStore.liveNowEvents(
+                let snapshot = sportsGridStore.displaySnapshot(
                     at: now,
                     filter: appStore.selectedHomeFilter,
                     watchableOnly: appStore.watchableOnly,
-                    searchText: searchText
+                    searchText: searchText,
+                    upcomingExpandedOverride: upcomingExpandedOverride
                 )
-                let soonEvents = sportsGridStore.startingSoonEvents(
-                    at: now,
-                    filter: appStore.selectedHomeFilter,
-                    watchableOnly: appStore.watchableOnly,
-                    searchText: searchText
-                )
-                let laterEvents = sportsGridStore.laterEvents(
-                    at: now,
-                    filter: appStore.selectedHomeFilter,
-                    watchableOnly: appStore.watchableOnly,
-                    searchText: searchText
-                )
+                let editorsPicksCount = snapshot.editorsPicksCount
+                let allEventsCount = snapshot.allEventsCount
+                let allLiveCount = snapshot.allLiveCount
+                let sportCounts = snapshot.sportCounts
+                let liveEvents = snapshot.liveEvents
+                let soonEvents = snapshot.soonEvents
+                let isUpcomingCollapsed = snapshot.isUpcomingCollapsed
+                let laterEvents = snapshot.laterEvents
+                let laterEventsCount = snapshot.laterEventsCount
+                let needsUpcomingResolved = !isUpcomingCollapsed || appStore.watchableOnly
 
                 VStack(spacing: 0) {
                     #if !os(tvOS)
@@ -93,7 +80,6 @@ struct SportsGridView: View {
                         if allEventsCount > 0 {
                             SportFilterBar(
                                 editorsPicksCount: editorsPicksCount,
-                                allEventsCount: allEventsCount,
                                 sportCounts: sportCounts,
                                 selectedFilter: $bindableAppStore.selectedHomeFilter
                             )
@@ -108,7 +94,6 @@ struct SportsGridView: View {
                                 if allEventsCount > 0 {
                                     SportFilterBar(
                                         editorsPicksCount: editorsPicksCount,
-                                        allEventsCount: allEventsCount,
                                         sportCounts: sportCounts,
                                         selectedFilter: $bindableAppStore.selectedHomeFilter,
                                         horizontalPadding: 0
@@ -147,7 +132,7 @@ struct SportsGridView: View {
                                     .buttonStyle(.borderedProminent)
                                 }
                                 .frame(maxWidth: .infinity, minHeight: 260)
-                            } else if liveEvents.isEmpty && soonEvents.isEmpty && laterEvents.isEmpty {
+                            } else if liveEvents.isEmpty && soonEvents.isEmpty && laterEventsCount == 0 {
                                 if !searchText.isEmpty {
                                     ContentUnavailableView.search
                                         .frame(maxWidth: .infinity, minHeight: 260)
@@ -155,12 +140,18 @@ struct SportsGridView: View {
                                     ContentUnavailableView {
                                         Label("No Editor's Picks Right Now", systemImage: "sparkles")
                                     } description: {
-                                        Text("There are ^[\(allEventsCount) live and upcoming event](inflect: true) available in All Sports.")
-                                    } actions: {
-                                        Button("Show All Sports") {
-                                            appStore.selectedHomeFilter = .all
+                                        if let topSport = sportCounts.first {
+                                            Text("There are ^[\(allEventsCount) live and upcoming event](inflect: true) available across sport tabs starting with \(topSport.sport).")
+                                        } else {
+                                            Text("Turn off Watchable Only or switch tabs to browse live and upcoming events.")
                                         }
-                                        .buttonStyle(.borderedProminent)
+                                    } actions: {
+                                        if let topSport = sportCounts.first {
+                                            Button("Browse \(topSport.sport)") {
+                                                appStore.selectedHomeFilter = .sport(topSport.sport)
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                        }
 
                                         if appStore.watchableOnly {
                                             Button("Show All Events") {
@@ -218,7 +209,7 @@ struct SportsGridView: View {
                                     )
                                 }
 
-                                if !laterEvents.isEmpty {
+                                if laterEventsCount > 0 {
                                     SportsGridSection(
                                         title: "UPCOMING",
                                         showsLiveIndicator: false,
@@ -226,7 +217,19 @@ struct SportsGridView: View {
                                         matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
                                         isResolvingChannels: sportsGridStore.isResolvingChannels,
                                         resolvedEventIDs: sportsGridStore.resolvedEventIDs,
-                                        now: now
+                                        now: now,
+                                        eventCountOverride: laterEventsCount,
+                                        isCollapsible: true,
+                                        isCollapsed: isUpcomingCollapsed,
+                                        onToggleCollapse: {
+                                            let currentlyExpanded = !isUpcomingCollapsed
+                                            withAnimation(.snappy(duration: 0.22)) {
+                                                upcomingExpandedOverride = !currentlyExpanded
+                                            }
+                                            if !currentlyExpanded {
+                                                sportsGridStore.matchDeferredUpcomingIfNeeded()
+                                            }
+                                        }
                                     )
                                 }
                             }
@@ -247,6 +250,24 @@ struct SportsGridView: View {
                     }
                 }
                 .background(Theme.canvasBackground)
+                .onAppear {
+                    if needsUpcomingResolved {
+                        sportsGridStore.matchDeferredUpcomingIfNeeded()
+                    }
+                }
+                .onChange(of: needsUpcomingResolved) { _, shouldResolve in
+                    if shouldResolve {
+                        sportsGridStore.matchDeferredUpcomingIfNeeded()
+                    }
+                }
+                .onChange(of: sportsGridStore.hasDeferredUpcomingMatches) { _, hasDeferred in
+                    if hasDeferred && needsUpcomingResolved {
+                        sportsGridStore.matchDeferredUpcomingIfNeeded()
+                    }
+                }
+                .onChange(of: appStore.selectedHomeFilter) {
+                    upcomingExpandedOverride = nil
+                }
             }
     }
 
@@ -312,14 +333,24 @@ struct SportsGridView: View {
     #endif
 
     private func reloadFeed(force: Bool) async {
-        let inputs = serverStore.matchingInputs(modelContext: modelContext)
+        let bundle = serverStore.matchingInputsBundle(modelContext: modelContext)
         let epgByKey = serverStore.epgProgramsByKey(modelContext: modelContext)
-        await sportsGridStore.refreshFeed(
+        async let sportsRefresh: Void = sportsGridStore.refreshFeed(
             forceRefresh: force,
-            channels: inputs.channels,
-            serversByID: inputs.serversByID,
+            channels: bundle.tvChannels,
+            serversByID: bundle.serversByID,
             preferredRegions: appStore.preferredRegions,
-            epgProgramsByKey: epgByKey
+            epgProgramsByKey: epgByKey,
+            prioritizeLiveEvents: true,
+            homeFilter: appStore.selectedHomeFilter,
+            deferCollapsedUpcoming: !appStore.watchableOnly
         )
+        async let radioRefresh: Void = radioGridStore.refreshFeed(
+            forceRefresh: force,
+            channels: bundle.radioChannels,
+            serversByID: bundle.serversByID,
+            preferredLanguages: appStore.preferredRadioLanguages
+        )
+        _ = await (sportsRefresh, radioRefresh)
     }
 }

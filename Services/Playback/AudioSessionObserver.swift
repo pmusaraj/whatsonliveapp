@@ -41,7 +41,17 @@ final class AudioSessionObserver {
             }
         }
 
-        tokens = [interruptionToken, routeToken]
+        let resetToken = notificationCenter.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                onEvent(.mediaServicesWereReset)
+            }
+        }
+
+        tokens = [interruptionToken, routeToken, resetToken]
     }
 
     func stop() {

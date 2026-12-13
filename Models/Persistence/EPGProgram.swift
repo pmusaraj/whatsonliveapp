@@ -3,6 +3,8 @@ import SwiftData
 
 @Model
 final class EPGProgram {
+    #Index<EPGProgram>([\.serverID], [\.channelEPGID], [\.startAt, \.endAt])
+
     @Attribute(.unique) var id: String
     var serverID: UUID
     var channelEPGID: String

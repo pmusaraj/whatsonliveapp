@@ -3,6 +3,8 @@ import SwiftData
 
 @Model
 final class LiveChannel {
+    #Index<LiveChannel>([\.serverID], [\.isFavorite], [\.lastWatchedAt], [\.serverID, \.categoryID])
+
     @Attribute(.unique) var id: String
     var serverID: UUID
     var streamID: Int
@@ -24,6 +26,8 @@ final class LiveChannel {
     var streamUserAgent: String = ""
     var resolvedEPGChannelID: String = ""
     var lastWatchedAt: Date? = nil
+    var isRadio: Bool = false
+    var languageHint: String = ""
 
     init(
         serverID: UUID,
@@ -45,7 +49,9 @@ final class LiveChannel {
         directStreamURL: String = "",
         streamUserAgent: String = "",
         resolvedEPGChannelID: String = "",
-        lastWatchedAt: Date? = nil
+        lastWatchedAt: Date? = nil,
+        isRadio: Bool = false,
+        languageHint: String = ""
     ) {
         self.id = "\(serverID.uuidString):\(streamID)"
         self.serverID = serverID
@@ -68,6 +74,8 @@ final class LiveChannel {
         self.streamUserAgent = streamUserAgent
         self.resolvedEPGChannelID = resolvedEPGChannelID
         self.lastWatchedAt = lastWatchedAt
+        self.isRadio = isRadio
+        self.languageHint = languageHint
     }
 
     var region: BroadcastRegion {
@@ -108,7 +116,9 @@ final class LiveChannel {
             isFavorite: isFavorite,
             directStreamURL: directStreamURL,
             streamUserAgent: streamUserAgent,
-            resolvedEPGChannelID: resolvedEPGChannelID
+            resolvedEPGChannelID: resolvedEPGChannelID,
+            isRadio: isRadio,
+            languageHint: languageHint
         )
     }
 }

@@ -21,6 +21,7 @@ struct ChannelsBrowserView: View {
     @State private var inlineDrawerChannels: [MatchedChannel] = []
     @State private var isInlineSurfaceSuppressed = false
     @State private var pipHandoffTask: Task<Void, Never>?
+    @State private var fullscreenController = FullscreenPresentationController()
     #endif
     @State private var inspectedChannel: LiveChannel?
 
@@ -40,18 +41,32 @@ struct ChannelsBrowserView: View {
     private var usesRegularWidthMetrics: Bool {
         horizontalSizeClass == .regular
     }
+
+    private var ownsInlinePlayback: Bool {
+        guard let playingItem else { return false }
+        return playerStore.restoreDestination == .channels(channelID: playingItem.id)
+    }
+
+    private var activeInlineSubtitle: String? {
+        guard let playingItem else { return nil }
+        return playingItem.categoryName.isEmpty
+            ? playingItem.serverName
+            : "\(playingItem.serverName) · \(playingItem.categoryName)"
+    }
+
+    private var activeDrawerChannels: [MatchedChannel] {
+        guard let playingItem else { return [] }
+        return inlineDrawerChannels.isEmpty
+            ? fallbackDrawerChannels(for: playingItem.id)
+            : inlineDrawerChannels
+    }
     #endif
 
     private var shouldLoadCatalog: Bool {
         #if os(tvOS)
         true
         #else
-        switch appStore.selectedTab {
-        case .favorites, .channels, .settings:
-            true
-        default:
-            false
-        }
+        appStore.selectedTab == .channels
         #endif
     }
 
@@ -138,24 +153,20 @@ struct ChannelsBrowserView: View {
                         )
                         #else
                         if let playingItem, !isInlineSurfaceSuppressed {
-                            let subtitle = playingItem.categoryName.isEmpty
-                                ? playingItem.serverName
-                                : "\(playingItem.serverName) · \(playingItem.categoryName)"
-                            let drawerChannels = inlineDrawerChannels.isEmpty
-                                ? fallbackDrawerChannels(for: playingItem.id)
-                                : inlineDrawerChannels
-
                             ChannelInlinePlayerBar(
                                 channel: playingItem,
-                                subtitle: subtitle,
-                                channels: drawerChannels,
+                                subtitle: activeInlineSubtitle,
+                                channels: activeDrawerChannels,
                                 isRegularWidth: usesRegularWidthMetrics,
-                                ownsActivePlayback: playerStore.restoreDestination == .channels(channelID: playingItem.id),
+                                ownsActivePlayback: ownsInlinePlayback,
                                 onSelectChannel: selectMatchedChannel,
                                 onToggleFavorite: toggleFavoriteFromDrawer,
                                 onRetry: retryInlinePlayback,
                                 onNextChannel: playNextChannel,
                                 onClose: stopInlinePlayback,
+                                onEnterFullscreen: {
+                                    fullscreenController.enterFullscreen(playerStore: playerStore, isManual: true)
+                                },
                                 onOpenSettings: {
                                     appStore.selectedTab = .settings
                                 }
@@ -262,6 +273,17 @@ struct ChannelsBrowserView: View {
         .onChange(of: playerStore.playbackState) {
             syncInlineStateWithPlayerStore()
         }
+        .fullscreenPlaybackPresentation(
+            controller: fullscreenController,
+            ownsActivePlayback: ownsInlinePlayback,
+            channels: activeDrawerChannels,
+            eventTitle: activeInlineSubtitle,
+            competitionLabel: playingItem?.name,
+            onSelectChannel: selectMatchedChannel,
+            onToggleFavorite: toggleFavoriteFromDrawer,
+            onRetry: retryInlinePlayback,
+            onNextChannel: playNextChannel
+        )
         #endif
         .sheet(item: $inspectedChannel) { channel in
             ChannelInspectorSheet(
@@ -487,21 +509,15 @@ struct ChannelsBrowserView: View {
             windowItems = [item]
         }
 
-        let targetIDs = Set(windowItems.map(\.id))
-        let serverIDs = Set(windowItems.map(\.serverID))
-        let descriptor: FetchDescriptor<LiveChannel>
-        if serverIDs.count == 1, let targetServerID = serverIDs.first {
-            descriptor = FetchDescriptor<LiveChannel>(
-                predicate: #Predicate { $0.serverID == targetServerID }
-            )
-        } else {
-            descriptor = FetchDescriptor<LiveChannel>()
-        }
+        let targetIDs = Array(Set(windowItems.map(\.id)))
+        let descriptor = FetchDescriptor<LiveChannel>(
+            predicate: #Predicate { targetIDs.contains($0.id) }
+        )
 
         let fetchedChannels = (try? modelContext.fetch(descriptor)) ?? []
         var channelsByID: [String: LiveChannel] = [:]
         channelsByID.reserveCapacity(targetIDs.count)
-        for fetched in fetchedChannels where targetIDs.contains(fetched.id) {
+        for fetched in fetchedChannels {
             channelsByID[fetched.id] = fetched
         }
 

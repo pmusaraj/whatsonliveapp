@@ -501,6 +501,84 @@ struct AutoPiPFallbackTests {
         #expect(store.playbackState == .playing)
     }
 
+    @Test("Stops playback cleanly when PiP fails to start while detached")
+    func pipStartupFailureStopsDetachedPlayback() async {
+        let avMock = MockPlaybackEngine(engineType: .avPlayer)
+        let store = PlayerStore(
+            initialEngineType: .avPlayer,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            pipStartupTimeout: .seconds(5),
+            engineFactory: { _ in avMock }
+        )
+
+        let server = makeServer(format: .m3u8)
+        let channel = makeMatchedChannel(serverID: server.id, streamID: 953, name: "BBC One")
+
+        store.registerVideoSurfaceVisible()
+        store.zap(to: channel, server: server, engineType: .avPlayer, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing }
+
+        #expect(store.transitionToPiPOnScreenExit())
+        store.unregisterVideoSurfaceVisible()
+        #expect(store.isStartingPiP)
+        #expect(!store.isPiPActive)
+
+        // Simulate AVPictureInPictureController failing to start PiP.
+        store.engineDidUpdatePiPActive(false)
+        #expect(!store.isStartingPiP)
+        #expect(!store.isPiPActive)
+        #expect(store.activeChannel == nil)
+        #expect(store.playbackState == .idle)
+    }
+
+    @Test("VLC fallback tears down AVPlayer before clearing delegate and honors same-server teardown delay")
+    func vlcFallbackTearsDownBeforeClearingDelegateAndWaits() async {
+        @MainActor final class TimingState {
+            var vlcLoadTime: ContinuousClock.Instant?
+            var stopTime: ContinuousClock.Instant?
+        }
+
+        let timing = TimingState()
+        let avMock = MockPlaybackEngine(engineType: .avPlayer)
+        avMock.failRemainingCount = 1
+        avMock.teardownDelay = .milliseconds(15)
+        let vlcMock = MockPlaybackEngine(engineType: .vlc)
+
+        let clock = ContinuousClock()
+
+        let store = PlayerStore(
+            initialEngineType: .avPlayer,
+            sameServerTeardownDelay: .milliseconds(35),
+            reconnectDelays: [],
+            failureClassifier: { _, message, _, _ in
+                await MainActor.run {
+                    timing.stopTime = clock.now
+                }
+                return StreamFailureDiagnosis(kind: .general, message: message, isRecoverable: true)
+            },
+            engineFactory: { type in
+                if type == .vlc {
+                    timing.vlcLoadTime = clock.now
+                    return vlcMock
+                }
+                return avMock
+            }
+        )
+
+        let server = makeServer(format: .auto)
+        let channel = makeMatchedChannel(serverID: server.id, streamID: 954, name: "Sky Sports Main")
+
+        store.zap(to: channel, server: server, engineType: .avPlayer, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing && store.activeEngineType == .vlc }
+
+        #expect(avMock.events.last == "stop")
+        #expect(!store.isPiPActive)
+        if let stopTime = timing.stopTime, let vlcLoadTime = timing.vlcLoadTime {
+            #expect(vlcLoadTime - stopTime >= .milliseconds(30))
+        }
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(2),
         condition: @MainActor () -> Bool

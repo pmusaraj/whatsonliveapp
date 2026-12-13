@@ -6,6 +6,7 @@ enum AudioSessionEvent: Equatable, Sendable {
     case interruptionEnded(shouldResume: Bool)
     case oldDeviceUnavailable
     case routeChanged
+    case mediaServicesWereReset
 
     static func fromInterruption(userInfo: [AnyHashable: Any]?) -> AudioSessionEvent? {
         guard let rawType = userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,

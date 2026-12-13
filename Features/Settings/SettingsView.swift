@@ -7,6 +7,7 @@ struct SettingsView: View {
     @Environment(ServerStore.self) private var serverStore
     @Environment(CloudSyncStore.self) private var cloudSyncStore
     @Environment(SportsGridStore.self) private var sportsGridStore
+    @Environment(RadioGridStore.self) private var radioGridStore
 
     @Query(sort: \XtreamServer.createdAt) private var servers: [XtreamServer]
 
@@ -49,6 +50,8 @@ struct SettingsView: View {
                 switch route {
                 case .preferredRegions:
                     PreferredRegionsView()
+                case .radioLanguages:
+                    RadioLanguagesView()
                 case .serverDetail(let serverID):
                     ServerDetailView(serverID: serverID)
                 case .categories(let serverID):
@@ -162,6 +165,23 @@ struct SettingsView: View {
                         Toggle("Watchable Events Only", isOn: $bindableAppStore.watchableOnly)
                             .tint(Theme.statusGreen)
                             .listRowBackground(Theme.surfacePrimary)
+                    }
+
+                    Section {
+                        NavigationLink(value: SettingsRoute.radioLanguages) {
+                            LabeledContent(
+                                "Radio Languages",
+                                value: appStore.preferredRadioLanguages.map(\.shortLabel).joined(separator: ", ")
+                            )
+                        }
+                        .listRowBackground(Theme.surfacePrimary)
+
+                        LabeledContent("Matched Stations", value: "\(radioGridStore.playableStations(for: appStore.preferredRadioLanguages).count)")
+                            .listRowBackground(Theme.surfacePrimary)
+                    } header: {
+                        Text("CarPlay & Radio")
+                    } footer: {
+                        Text("CarPlay streams globally available live soccer radio multiplexes matched from your connected playlists.")
                     }
 
                     Section {
@@ -327,14 +347,20 @@ struct SettingsView: View {
 
     private func refreshFeed() {
         Task {
-            let inputs = serverStore.matchingInputs(modelContext: modelContext)
+            let bundle = serverStore.matchingInputsBundle(modelContext: modelContext)
             let epgByKey = serverStore.epgProgramsByKey(modelContext: modelContext)
             await sportsGridStore.refreshFeed(
                 forceRefresh: true,
-                channels: inputs.channels,
-                serversByID: inputs.serversByID,
+                channels: bundle.tvChannels,
+                serversByID: bundle.serversByID,
                 preferredRegions: appStore.preferredRegions,
                 epgProgramsByKey: epgByKey
+            )
+            await radioGridStore.refreshFeed(
+                forceRefresh: true,
+                channels: bundle.radioChannels,
+                serversByID: bundle.serversByID,
+                preferredLanguages: appStore.preferredRadioLanguages
             )
         }
     }

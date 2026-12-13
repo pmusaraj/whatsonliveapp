@@ -1,10 +1,20 @@
 import SwiftUI
 
 struct ChannelLogoBadge: View {
+    private static let prefixRegex = try! NSRegularExpression(
+        pattern: #"^[A-Za-z]{2,8}(?:[\-\s_][A-Za-z]{2,4})?\s*[:\|\-–—/]+\s*"#
+    )
+
+    @Environment(\.displayScale) private var displayScale
+
     let iconURL: String
     let channelName: String
     var serverColorToken: ServerColorToken?
     var size: Double = 36
+
+    @State private var loadedImage: UIImage?
+    @State private var loadedURL: URL?
+    @State private var loadedPixelSize = 0
 
     private var remoteURL: URL? {
         let trimmed = iconURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -17,6 +27,22 @@ struct ChannelLogoBadge: View {
         return url
     }
 
+    private var targetPixelSize: Int {
+        ChannelLogoCache.bucketedPixelSize(forPoints: size, scale: displayScale)
+    }
+
+    private var displayedImage: UIImage? {
+        guard let remoteURL else { return nil }
+        if loadedURL == remoteURL, loadedPixelSize == targetPixelSize, let loadedImage {
+            return loadedImage
+        }
+        return ChannelLogoCache.shared.cachedImage(for: remoteURL, maxPixelSize: targetPixelSize)
+    }
+
+    private var loadTaskID: String {
+        "\(remoteURL?.absoluteString ?? "")|\(targetPixelSize)"
+    }
+
     private var monogram: String {
         Self.makeMonogram(from: channelName)
     }
@@ -26,18 +52,11 @@ struct ChannelLogoBadge: View {
             RoundedRectangle(cornerRadius: 8)
                 .fill(Theme.surfaceSecondary)
 
-            if let remoteURL {
-                AsyncImage(url: remoteURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFit()
-                            .padding(4)
-                    default:
-                        monogramLabel
-                    }
-                }
+            if let displayedImage {
+                Image(uiImage: displayedImage)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(4)
             } else {
                 monogramLabel
             }
@@ -61,6 +80,29 @@ struct ChannelLogoBadge: View {
             }
         }
         .accessibilityHidden(true)
+        .task(id: loadTaskID) {
+            guard let url = remoteURL else {
+                loadedImage = nil
+                loadedURL = nil
+                loadedPixelSize = 0
+                return
+            }
+            let pixelSize = targetPixelSize
+            if let cached = ChannelLogoCache.shared.cachedImage(for: url, maxPixelSize: pixelSize) {
+                loadedImage = cached
+                loadedURL = url
+                loadedPixelSize = pixelSize
+                return
+            }
+            if loadedURL != url || loadedPixelSize != pixelSize {
+                loadedImage = nil
+            }
+            let image = await ChannelLogoCache.shared.loadImage(for: url, maxPixelSize: pixelSize)
+            guard !Task.isCancelled else { return }
+            loadedImage = image
+            loadedURL = url
+            loadedPixelSize = pixelSize
+        }
     }
 
     private var monogramLabel: some View {
@@ -75,7 +117,10 @@ struct ChannelLogoBadge: View {
     private static func makeMonogram(from rawName: String) -> String {
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         let stripped: String
-        if let prefixRange = trimmed.range(of: #"^[A-Za-z]{2,8}(?:[\-\s_][A-Za-z]{2,4})?\s*[:\|\-–—/]+\s*"#, options: .regularExpression) {
+        if let prefixMatch = prefixRegex.firstMatch(
+            in: trimmed,
+            range: NSRange(trimmed.startIndex..., in: trimmed)
+        ), let prefixRange = Range(prefixMatch.range, in: trimmed) {
             stripped = String(trimmed[prefixRange.upperBound...])
         } else {
             stripped = trimmed

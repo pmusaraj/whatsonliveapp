@@ -33,8 +33,13 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var failureObserverTask: Task<Void, Never>?
+    private var stallObserverTask: Task<Void, Never>?
+    private var endObserverTask: Task<Void, Never>?
     private var telemetryTask: Task<Void, Never>?
     private var transitionResumeTask: Task<Void, Never>?
+    private var pendingPiPRestoreTimeoutTask: Task<Void, Never>?
+    private var pendingPiPRestoreCompletion: ((Bool) -> Void)?
+    private var loadGeneration: UInt64 = 0
     private var isStopping = false
     private var isPausedByUser = false
     private var allowsPiP = false
@@ -51,6 +56,8 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
 
     func load(_ request: PlaybackRequest) async {
         await stopAndTeardown()
+        loadGeneration &+= 1
+        let generation = loadGeneration
         isStopping = false
         isPausedByUser = false
         allowsPiP = request.allowsPiP
@@ -66,7 +73,7 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
         var assetOptions: [String: Any] = [:]
         let userAgent = request.userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
         if !userAgent.isEmpty {
-            assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": userAgent]
+            assetOptions[AVURLAssetHTTPUserAgentKey] = userAgent
         }
 
         let asset = AVURLAsset(url: request.url, options: assetOptions)
@@ -88,17 +95,29 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
 
         configurePiPControllerIfNeeded()
 
-        attachObservers(to: avPlayer, item: item)
+        attachObservers(to: avPlayer, item: item, generation: generation)
         audioSessionObserver.start { [weak self] event in
             self?.handleAudioSessionEvent(event)
         }
         avPlayer.play()
-        startTelemetryPolling(item: item)
+        startTelemetryPolling(item: item, generation: generation)
     }
 
     func play() {
         isPausedByUser = false
         shouldResumeAfterAudioInterruption = false
+        AudioSessionConfigurator.activatePlaybackSession()
+        if let item = player?.currentItem,
+           let lastRange = item.seekableTimeRanges.last?.timeRangeValue {
+            let liveEdge = CMTimeAdd(lastRange.start, lastRange.duration)
+            let current = item.currentTime()
+            if liveEdge.isValid, liveEdge.isNumeric, current.isValid, current.isNumeric {
+                let behindSeconds = CMTimeGetSeconds(CMTimeSubtract(liveEdge, current))
+                if behindSeconds.isFinite && behindSeconds > 15 {
+                    item.seek(to: liveEdge, toleranceBefore: .positiveInfinity, toleranceAfter: .zero, completionHandler: nil)
+                }
+            }
+        }
         player?.play()
     }
 
@@ -112,7 +131,9 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
     }
 
     func stopAndTeardown() async {
+        loadGeneration &+= 1
         isStopping = true
+        completePendingPiPRestore(false)
         isPausedByUser = false
         allowsPiP = false
         shouldResumeAfterAudioInterruption = false
@@ -125,6 +146,10 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
         telemetryTask = nil
         failureObserverTask?.cancel()
         failureObserverTask = nil
+        stallObserverTask?.cancel()
+        stallObserverTask = nil
+        endObserverTask?.cancel()
+        endObserverTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
         timeControlObservation?.invalidate()
@@ -146,11 +171,19 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
 
     func selectAudioTrack(id: String) {
         guard let item = player?.currentItem else { return }
+        let generation = loadGeneration
         Task { [weak self] in
             guard let group = try? await item.asset.loadMediaSelectionGroup(for: .audible) else { return }
+            guard let self,
+                  !Task.isCancelled,
+                  self.loadGeneration == generation,
+                  !self.isStopping,
+                  self.player?.currentItem === item else {
+                return
+            }
             guard let option = group.options.first(where: { Self.trackID(for: $0) == id }) else { return }
             item.select(option, in: group)
-            await self?.refreshAudioTracks(item: item)
+            await self.refreshAudioTracks(item: item, generation: generation)
         }
     }
 
@@ -220,6 +253,9 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
         }
         containerView.playerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
         configurePiPControllerIfNeeded()
+        if containerView.window != nil {
+            completePendingPiPRestore(true)
+        }
 
         guard !isPausedByUser,
               let deadline = transitionResumeDeadline,
@@ -227,12 +263,17 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
             return
         }
 
+        let generation = loadGeneration
         resumeIfSpuriouslyPaused(avPlayer)
         transitionResumeTask?.cancel()
         transitionResumeTask = Task { [weak self] in
             for delay in [Duration.milliseconds(150), Duration.milliseconds(350)] {
                 try? await Task.sleep(for: delay)
-                guard let self, !Task.isCancelled, !self.isStopping, !self.isPausedByUser else { return }
+                guard let self,
+                      !Task.isCancelled,
+                      self.loadGeneration == generation,
+                      !self.isStopping,
+                      !self.isPausedByUser else { return }
                 guard let currentDeadline = self.transitionResumeDeadline,
                       ContinuousClock.now <= currentDeadline,
                       self.player === avPlayer else {
@@ -261,8 +302,11 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
             if shouldResumePlayback {
                 AudioSessionConfigurator.activatePlaybackSession()
                 avPlayer.play()
-            } else if avPlayer.timeControlStatus == .paused {
-                delegate?.engineDidUpdateState(.paused)
+            } else {
+                isPausedByUser = true
+                if avPlayer.timeControlStatus == .paused {
+                    delegate?.engineDidUpdateState(.paused)
+                }
             }
         case .oldDeviceUnavailable:
             guard !isStopping, player != nil else { return }
@@ -277,16 +321,34 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
                 AudioSessionConfigurator.activatePlaybackSession()
                 avPlayer.play()
             }
+        case .mediaServicesWereReset:
+            guard !isStopping else { return }
+            _ = AudioSessionConfigurator.activatePlaybackSession(force: true)
+            if !isPausedByUser, let item = player?.currentItem {
+                notifyFailure(
+                    for: item,
+                    error: nil,
+                    fallbackMessage: "Media services were reset. Reconnecting..."
+                )
+            }
         }
     }
 
-    private func attachObservers(to avPlayer: AVPlayer, item: AVPlayerItem) {
+    private func attachObservers(to avPlayer: AVPlayer, item: AVPlayerItem, generation: UInt64) {
         statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.isStopping else { return }
+                guard let self,
+                      self.loadGeneration == generation,
+                      !self.isStopping,
+                      self.player === avPlayer,
+                      self.player?.currentItem === observedItem else { return }
                 switch observedItem.status {
                 case .readyToPlay:
-                    await self.refreshAudioTracks(item: observedItem)
+                    await self.refreshAudioTracks(item: observedItem, generation: generation)
+                    guard self.loadGeneration == generation,
+                          !self.isStopping,
+                          self.player === avPlayer,
+                          self.player?.currentItem === observedItem else { return }
                     if avPlayer.timeControlStatus == .playing {
                         self.hasNotifiedFailureForCurrentLoad = false
                         self.delegate?.engineDidUpdateState(.playing)
@@ -307,7 +369,10 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
 
         timeControlObservation = avPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] observedPlayer, _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.isStopping else { return }
+                guard let self,
+                      self.loadGeneration == generation,
+                      !self.isStopping,
+                      self.player === observedPlayer else { return }
                 switch observedPlayer.timeControlStatus {
                 case .playing:
                     self.hasNotifiedFailureForCurrentLoad = false
@@ -327,6 +392,12 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
                         observedPlayer.play()
                         return
                     }
+                    #if !os(tvOS)
+                    if self.pipController?.isPictureInPictureActive == true,
+                       !self.shouldResumeAfterAudioInterruption {
+                        self.isPausedByUser = true
+                    }
+                    #endif
                     if observedPlayer.currentItem?.status == .readyToPlay {
                         self.delegate?.engineDidUpdateState(.paused)
                     }
@@ -342,7 +413,10 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
                 object: item
             )
             for await note in notifications {
-                guard let self, !self.isStopping else { break }
+                guard let self,
+                      self.loadGeneration == generation,
+                      !self.isStopping,
+                      self.player?.currentItem === item else { break }
                 let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
                 self.notifyFailure(
                     for: item,
@@ -351,14 +425,56 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
                 )
             }
         }
+
+        stallObserverTask = Task { [weak self] in
+            let notifications = NotificationCenter.default.notifications(
+                named: .AVPlayerItemPlaybackStalled,
+                object: item
+            )
+            for await _ in notifications {
+                guard let self,
+                      self.loadGeneration == generation,
+                      !self.isStopping,
+                      self.player?.currentItem === item else { break }
+                self.delegate?.engineDidUpdateState(.buffering)
+            }
+        }
+
+        endObserverTask = Task { [weak self] in
+            let notifications = NotificationCenter.default.notifications(
+                named: .AVPlayerItemDidPlayToEndTime,
+                object: item
+            )
+            for await _ in notifications {
+                guard let self,
+                      self.loadGeneration == generation,
+                      !self.isStopping,
+                      self.player?.currentItem === item else { break }
+                self.notifyFailure(
+                    for: item,
+                    error: nil,
+                    fallbackMessage: "Stream ended unexpectedly."
+                )
+            }
+        }
     }
 
     private func notifyFailure(for item: AVPlayerItem, error: Error?, fallbackMessage: String) {
-        guard !isStopping, !hasNotifiedFailureForCurrentLoad else { return }
+        guard !isStopping, !hasNotifiedFailureForCurrentLoad, player?.currentItem === item else { return }
         hasNotifiedFailureForCurrentLoad = true
 
-        let statusCode = item.errorLog()?.events.last?.errorStatusCode
         let nsError = error as NSError?
+        let recentErrorEvent: AVPlayerItemErrorLogEvent? = {
+            guard nsError?.domain != NSURLErrorDomain,
+                  let event = item.errorLog()?.events.last else {
+                return nil
+            }
+            if let date = event.date, Date.now.timeIntervalSince(date) > 15 {
+                return nil
+            }
+            return event
+        }()
+        let statusCode = recentErrorEvent?.errorStatusCode
         if statusCode == 403 || statusCode == 451 || nsError?.code == -12660 {
             delegate?.engineDidFail(
                 message: "This channel appears to be geo-blocked in your region.",
@@ -382,30 +498,41 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
         }
     }
 
-    private func startTelemetryPolling(item: AVPlayerItem) {
+    private func startTelemetryPolling(item: AVPlayerItem, generation: UInt64) {
         telemetryTask?.cancel()
         telemetryTask = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self, !self.isStopping else { break }
+                guard let self,
+                      self.loadGeneration == generation,
+                      !self.isStopping,
+                      self.player?.currentItem === item else { break }
                 if let avPlayer = self.player, avPlayer.timeControlStatus == .playing {
                     self.delegate?.engineDidUpdateState(.playing)
                 }
-                await self.publishTelemetry(for: item)
+                await self.publishTelemetry(for: item, generation: generation)
                 try? await Task.sleep(for: .seconds(2))
             }
         }
     }
 
-    private func publishTelemetry(for item: AVPlayerItem) async {
+    private func publishTelemetry(for item: AVPlayerItem, generation: UInt64) async {
+        guard item.status == .readyToPlay,
+              loadGeneration == generation,
+              !isStopping,
+              player?.currentItem === item else { return }
+
         let size = item.presentationSize
         let width = Int(size.width.rounded())
         let height = Int(size.height.rounded())
 
         var fps = 0.0
         var videoCodec: String?
+        var audioCodec: String?
 
-        if let videoTracks = try? await item.asset.loadTracks(withMediaType: .video),
-           let primaryVideo = videoTracks.first {
+        let assetVideoTrack = (try? await item.asset.loadTracks(withMediaType: .video))?.first
+        let itemVideoTrack = item.tracks.compactMap(\.assetTrack).first(where: { $0.mediaType == .video })
+        let primaryVideo = assetVideoTrack ?? itemVideoTrack
+        if let primaryVideo {
             if let nominalFPS = try? await primaryVideo.load(.nominalFrameRate), nominalFPS > 0 {
                 fps = Double(nominalFPS)
             }
@@ -416,24 +543,51 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
             }
         }
 
+        if let audioTracks = try? await item.asset.loadTracks(withMediaType: .audio),
+           let primaryAudio = audioTracks.first,
+           let descriptions = try? await primaryAudio.load(.formatDescriptions),
+           let firstDesc = descriptions.first {
+            let subType = CMFormatDescriptionGetMediaSubType(firstDesc)
+            audioCodec = StreamTelemetry.audioCodecName(from: subType)
+        } else if let itemAudioTrack = item.tracks.compactMap(\.assetTrack).first(where: { $0.mediaType == .audio }),
+                  let descriptions = try? await itemAudioTrack.load(.formatDescriptions),
+                  let firstDesc = descriptions.first {
+            let subType = CMFormatDescriptionGetMediaSubType(firstDesc)
+            audioCodec = StreamTelemetry.audioCodecName(from: subType)
+        }
+
+        guard !Task.isCancelled,
+              loadGeneration == generation,
+              !isStopping,
+              player?.currentItem === item else {
+            return
+        }
+
         let indicatedBitrate = item.accessLog()?.events.last?.indicatedBitrate ?? 0
         let bitrateKbps = indicatedBitrate > 0 ? Int((indicatedBitrate / 1000).rounded()) : nil
+        let hasVideoTrack = primaryVideo != nil || width > 0 || height > 0 || videoCodec != nil
 
         let telemetry = StreamTelemetry(
             width: width,
             height: height,
             fps: fps,
             videoCodec: videoCodec,
-            audioCodec: nil,
+            audioCodec: audioCodec,
             videoBitrateKbps: bitrateKbps,
-            engineName: engineType.shortName
+            engineName: engineType.shortName,
+            hasVideoTrack: hasVideoTrack
         )
         delegate?.engineDidUpdateTelemetry(telemetry)
     }
 
-    private func refreshAudioTracks(item: AVPlayerItem) async {
+    private func refreshAudioTracks(item: AVPlayerItem, generation: UInt64) async {
         guard let group = try? await item.asset.loadMediaSelectionGroup(for: .audible) else {
-            delegate?.engineDidUpdateAudioTracks([])
+            if !Task.isCancelled, loadGeneration == generation, !isStopping, player?.currentItem === item {
+                delegate?.engineDidUpdateAudioTracks([])
+            }
+            return
+        }
+        guard !Task.isCancelled, loadGeneration == generation, !isStopping, player?.currentItem === item else {
             return
         }
         let selected = item.currentMediaSelection.selectedMediaOption(in: group)
@@ -465,10 +619,17 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
         }
     }
 
+    private func completePendingPiPRestore(_ restored: Bool) {
+        pendingPiPRestoreTimeoutTask?.cancel()
+        pendingPiPRestoreTimeoutTask = nil
+        guard let completion = pendingPiPRestoreCompletion else { return }
+        pendingPiPRestoreCompletion = nil
+        completion(restored)
+    }
+
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
-        notifyPiPActive(true)
     }
 
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(
@@ -487,6 +648,15 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                completePendingPiPRestore(true)
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.completePendingPiPRestore(true)
+            }
+        }
         notifyPiPActive(false)
     }
 
@@ -494,21 +664,30 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
         _ pictureInPictureController: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
+        final class CompletionBox: @unchecked Sendable {
+            let handler: (Bool) -> Void
+            init(_ handler: @escaping (Bool) -> Void) { self.handler = handler }
+        }
+        let box = CompletionBox(completionHandler)
+        let enqueueRestore: @MainActor () -> Void = { [weak self] in
+            guard let self else {
+                box.handler(false)
+                return
+            }
+            self.completePendingPiPRestore(false)
+            self.pendingPiPRestoreCompletion = box.handler
+            let generation = self.loadGeneration
+            self.pendingPiPRestoreTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled, self.loadGeneration == generation else { return }
+                self.completePendingPiPRestore(true)
+            }
+            self.delegate?.engineDidRequestRestoreFromPiP()
+        }
         if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                delegate?.engineDidRequestRestoreFromPiP()
-            }
-            completionHandler(true)
+            MainActor.assumeIsolated { enqueueRestore() }
         } else {
-            final class CompletionBox: @unchecked Sendable {
-                let handler: (Bool) -> Void
-                init(_ handler: @escaping (Bool) -> Void) { self.handler = handler }
-            }
-            let box = CompletionBox(completionHandler)
-            Task { @MainActor [weak self] in
-                self?.delegate?.engineDidRequestRestoreFromPiP()
-                box.handler(true)
-            }
+            Task { @MainActor in enqueueRestore() }
         }
     }
 }

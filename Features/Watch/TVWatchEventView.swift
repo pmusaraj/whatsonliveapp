@@ -107,6 +107,126 @@ struct TVWatchEventView: View {
     }
 
     private var previewSurface: some View {
+        Group {
+            if playerStore.isPlayingAudioOnly, let active = playerStore.activeChannel {
+                audioPreviewSurface(active: active)
+            } else {
+                videoPreviewSurface
+            }
+        }
+    }
+
+    private func audioPreviewSurface(active: MatchedChannel) -> some View {
+        HStack(spacing: 18) {
+            ZStack {
+                Circle()
+                    .fill(isPlaybackFailed ? Theme.warningAmber.opacity(0.18) : Theme.accentBlue.opacity(0.18))
+                    .frame(width: 56, height: 56)
+
+                switch playerStore.playbackState {
+                case .connecting, .buffering, .reconnecting:
+                    ProgressView()
+                        .tint(Theme.accentBlue)
+                case .failed:
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Theme.warningAmber)
+                default:
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.title3)
+                        .foregroundStyle(Theme.accentBlue)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(active.channel.name)
+                    .font(.callout)
+                    .bold()
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+
+                HStack(spacing: 8) {
+                    switch playerStore.playbackState {
+                    case .playing:
+                        Circle()
+                            .fill(Theme.statusGreen)
+                            .frame(width: 8, height: 8)
+                        Text("LIVE AUDIO")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.statusGreen)
+                    case .paused:
+                        Text("Paused")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    case .connecting, .buffering:
+                        Text("Connecting...")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    case .reconnecting(let attempt, let maxAttempts):
+                        Text("Reconnecting (\(attempt)/\(maxAttempts))...")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    case .failed(let message, _):
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(Theme.warningAmber)
+                            .lineLimit(1)
+                    case .idle:
+                        Text(active.serverName)
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+
+                    Text("• \(active.serverName)")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+
+                    if let telemetry = playerStore.telemetry {
+                        TagPillView(
+                            title: telemetry.summaryPillText,
+                            tint: Theme.statusGreen,
+                            background: Theme.statusGreen.opacity(0.2)
+                        )
+                    }
+                }
+            }
+
+            Spacer(minLength: 16)
+
+            Label(
+                playerStore.playbackState == .paused ? "Play" : "Pause",
+                systemImage: playerStore.playbackState == .paused ? "play.fill" : "pause.fill"
+            )
+            .font(.callout)
+            .bold()
+            .foregroundStyle(.white)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(Theme.accentBlue.opacity(0.92), in: Capsule())
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 22)
+        .frame(maxWidth: .infinity)
+        .background {
+            if !playerStore.isFullscreen {
+                VideoRenderContainerView(
+                    renderView: playerStore.renderView,
+                    onAttachedToWindow: { playerStore.handleRenderSurfaceAttached() }
+                )
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
+                .allowsHitTesting(false)
+            }
+        }
+        .background(Theme.surfacePrimary, in: .rect(cornerRadius: Theme.cardCornerRadius))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.cardCornerRadius)
+                .strokeBorder(Theme.borderHairline, lineWidth: 1)
+        }
+    }
+
+    private var videoPreviewSurface: some View {
         ZStack {
             Color.black
 
@@ -249,10 +369,28 @@ struct TVWatchEventView: View {
 
     private var actionStrip: some View {
         HStack(spacing: 16) {
-            Button("Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right", action: handlePreviewPrimaryAction)
+            if playerStore.isPlayingAudioOnly {
+                Button(
+                    playerStore.playbackState == .paused ? "Play" : "Pause",
+                    systemImage: playerStore.playbackState == .paused ? "play.fill" : "pause.fill",
+                    action: handlePreviewPrimaryAction
+                )
                 .buttonStyle(.borderedProminent)
                 .focused($focusArea, equals: .fullscreenButton)
                 .disabled(matchedChannels.isEmpty && hasConfiguredServers)
+
+                Button(
+                    playerStore.isMuted ? "Unmute" : "Mute",
+                    systemImage: playerStore.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                    action: playerStore.toggleMute
+                )
+                .buttonStyle(.bordered)
+            } else {
+                Button("Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right", action: handlePreviewPrimaryAction)
+                    .buttonStyle(.borderedProminent)
+                    .focused($focusArea, equals: .fullscreenButton)
+                    .disabled(matchedChannels.isEmpty && hasConfiguredServers)
+            }
 
             if matchedChannels.count > 1 {
                 Button("Next Feed", systemImage: "forward.fill", action: onNextChannel)
@@ -388,7 +526,7 @@ struct TVWatchEventView: View {
                                     }
                                 },
                                 onWatchFullscreen: {
-                                    if !isSelected {
+                                    if !isPlayingRow {
                                         onSelectChannel(matched)
                                     }
                                     onToggleFullscreen()
@@ -409,11 +547,17 @@ struct TVWatchEventView: View {
     }
 
     private func handlePreviewPrimaryAction() {
-        if playerStore.activeChannel != nil {
+        if playerStore.isPlayingAudioOnly {
+            playerStore.togglePlayPause()
+        } else if playerStore.activeChannel != nil {
             onToggleFullscreen()
         } else if let first = matchedChannels.first {
             onSelectChannel(first)
-            onToggleFullscreen()
+            if !first.channel.isRadio
+                && !SportsCategoryDetector.isRadioCategory(first.channel.categoryName)
+                && !SportsCategoryDetector.isAudioStreamURL(first.channel.directStreamURL) {
+                onToggleFullscreen()
+            }
         } else if !hasConfiguredServers {
             onOpenSettings()
         }

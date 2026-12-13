@@ -248,15 +248,15 @@ struct AutoRefreshTests {
         ))
     }
 
-    @Test("Enforces 5-minute threshold for sports feed refreshes")
+    @Test("Enforces 12-hour threshold for sports feed refreshes")
     func sportsFeedPolicyThreshold() {
         let policy = AutoRefreshPolicy()
         let now = Date(timeIntervalSince1970: 1_800_000_000)
 
         #expect(policy.shouldRefreshSportsFeed(lastRefreshedAt: nil, now: now))
-        #expect(!policy.shouldRefreshSportsFeed(lastRefreshedAt: now.addingTimeInterval(-(5 * 60 - 1)), now: now))
-        #expect(!policy.shouldRefreshSportsFeed(lastRefreshedAt: now.addingTimeInterval(-5 * 60), now: now))
-        #expect(policy.shouldRefreshSportsFeed(lastRefreshedAt: now.addingTimeInterval(-(5 * 60 + 1)), now: now))
+        #expect(!policy.shouldRefreshSportsFeed(lastRefreshedAt: now.addingTimeInterval(-(12 * 3600 - 1)), now: now))
+        #expect(!policy.shouldRefreshSportsFeed(lastRefreshedAt: now.addingTimeInterval(-12 * 3600), now: now))
+        #expect(policy.shouldRefreshSportsFeed(lastRefreshedAt: now.addingTimeInterval(-(12 * 3600 + 1)), now: now))
     }
 
     // MARK: - ServerStore Auto-Refresh
@@ -614,7 +614,7 @@ struct AutoRefreshTests {
 
     // MARK: - SportsGridStore Auto-Refresh
 
-    @Test("Refreshes sports feed when stale and skips within 5-minute window")
+    @Test("Refreshes sports feed when stale and skips within 12-hour window")
     func refreshesSportsFeedOnStaleAndRespectsThreshold() async throws {
         let now = Date.now
         let iso = ISO8601DateFormatter()
@@ -668,7 +668,7 @@ struct AutoRefreshTests {
         #expect(countAfterFirst > 0)
 
         let refreshedWithinWindow = await store.refreshFeedIfStale(
-            now: now.addingTimeInterval(2 * 60),
+            now: now.addingTimeInterval(6 * 3600),
             channels: [],
             serversByID: [:],
             preferredRegions: [.uk]
@@ -677,11 +677,118 @@ struct AutoRefreshTests {
         #expect(requestCount.withLock { $0 } == countAfterFirst)
 
         let refreshedAfterStale = await store.refreshFeedIfStale(
-            now: now.addingTimeInterval(6 * 60),
+            now: now.addingTimeInterval(12 * 3600 + 60),
             channels: [],
             serversByID: [:],
             preferredRegions: [.uk]
         )
         #expect(refreshedAfterStale)
+        #expect(requestCount.withLock { $0 } > countAfterFirst)
+    }
+
+    @Test("Disk cache persists across HeyWhatsOnClient instances until expired or forced")
+    func diskCachePersistsAcrossClientInstancesUntilExpiredOrForced() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("heywhatson-cache-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let now = Date.now
+        let iso = ISO8601DateFormatter()
+        let startISO = iso.string(from: now.addingTimeInterval(-300))
+        let endISO = iso.string(from: now.addingTimeInterval(3600))
+        let generatedISO = iso.string(from: now)
+
+        let picksData = Data("""
+        {
+          "generatedAt": "\(generatedISO)",
+          "picks": [
+            {
+              "id": "match-cache-1",
+              "title": "Liverpool vs Arsenal",
+              "sportType": "Football",
+              "competition": "Premier League",
+              "startAt": "\(startISO)",
+              "endAt": "\(endISO)",
+              "channels": []
+            }
+          ]
+        }
+        """.utf8)
+        let radioData = Data("""
+        {
+          "generatedAt": "\(generatedISO)",
+          "stations": [],
+          "activeMultiplexes": [],
+          "events": []
+        }
+        """.utf8)
+
+        let feedURL = try #require(URL(string: "https://heywhatson.test/editors-picks.json"))
+        let radioURL = try #require(URL(string: "https://heywhatson.test/live-soccer-radio.json"))
+        let requestCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        AutoRefreshMockURLProtocol.handler = { request in
+            let url = try #require(request.url)
+            requestCount.withLock { $0 += 1 }
+            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (response, url.lastPathComponent == "live-soccer-radio.json" ? radioData : picksData)
+        }
+        defer { AutoRefreshMockURLProtocol.handler = nil }
+
+        let client1 = HeyWhatsOnClient(
+            session: makeSession(),
+            feedURL: feedURL,
+            liveSoccerRadioURL: radioURL,
+            cacheTTL: 12 * 3600,
+            cacheDirectory: tempDir
+        )
+        let picks1 = try await client1.fetchSportsFeed()
+        let radio1 = try #require(await client1.fetchLiveSoccerRadioFeed())
+        #expect(picks1.events.count == 1)
+        #expect(radio1.generatedAt != nil)
+        #expect(requestCount.withLock { $0 } == 2)
+
+        // Fresh client simulates relaunching the app within 12 hours: zero HTTP calls.
+        let client2 = HeyWhatsOnClient(
+            session: makeSession(),
+            feedURL: feedURL,
+            liveSoccerRadioURL: radioURL,
+            cacheTTL: 12 * 3600,
+            cacheDirectory: tempDir
+        )
+        let picks2 = try await client2.fetchSportsFeed()
+        let radio2 = try #require(await client2.fetchLiveSoccerRadioFeed())
+        #expect(picks2.events.count == 1)
+        #expect(abs(picks2.fetchedAt.timeIntervalSince(picks1.fetchedAt)) < 0.01)
+        #expect(abs(radio2.fetchedAt.timeIntervalSince(radio1.fetchedAt)) < 0.01)
+        #expect(requestCount.withLock { $0 } == 2)
+
+        // forceRefresh bypasses both memory and disk caches.
+        _ = try await client2.fetchSportsFeed(forceRefresh: true)
+        _ = await client2.fetchLiveSoccerRadioFeed(forceRefresh: true)
+        #expect(requestCount.withLock { $0 } == 4)
+
+        // Expired disk cache (cacheTTL == 0) triggers fresh HTTP calls.
+        let expiredClient = HeyWhatsOnClient(
+            session: makeSession(),
+            feedURL: feedURL,
+            liveSoccerRadioURL: radioURL,
+            cacheTTL: 0,
+            cacheDirectory: tempDir
+        )
+        _ = try await expiredClient.fetchSportsFeed()
+        _ = await expiredClient.fetchLiveSoccerRadioFeed()
+        #expect(requestCount.withLock { $0 } == 6)
+    }
+
+    @Test("BackgroundRefreshManager builds once-daily BGAppRefreshTaskRequest")
+    func backgroundRefreshManagerDailyScheduleContract() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let request = BackgroundRefreshManager.makeDailyRefreshRequest(now: now)
+
+        #expect(request.identifier == BackgroundRefreshManager.homeRefreshTaskIdentifier)
+        #expect(request.identifier == "com.musaraj.WhatsOnLive.home-refresh")
+        #expect(BackgroundRefreshManager.dailyRefreshInterval == 24 * 3600)
+        #expect(request.earliestBeginDate == now.addingTimeInterval(24 * 3600))
     }
 }

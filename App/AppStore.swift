@@ -5,6 +5,7 @@ import Observation
 @MainActor
 final class AppStore {
     private static let preferredRegionsKey = "whatsonlive.preferredRegions"
+    private static let preferredRadioLanguagesKey = "whatsonlive.preferredRadioLanguages"
     private static let watchableOnlyKey = "whatsonlive.watchableOnly"
     private static let preferredEngineKey = "whatsonlive.preferredEngine"
     private static let autoPlayTopChannelKey = "whatsonlive.autoPlayTopChannel"
@@ -22,6 +23,13 @@ final class AppStore {
     var preferredRegions: [BroadcastRegion] {
         didSet {
             UserDefaults.standard.set(preferredRegions.map(\.rawValue), forKey: Self.preferredRegionsKey)
+            onPreferencesChanged?()
+        }
+    }
+
+    var preferredRadioLanguages: [BroadcastLanguage] {
+        didSet {
+            UserDefaults.standard.set(preferredRadioLanguages.map(\.rawValue), forKey: Self.preferredRadioLanguagesKey)
             onPreferencesChanged?()
         }
     }
@@ -69,6 +77,12 @@ final class AppStore {
         } else {
             self.preferredRegions = BroadcastRegion.priorityRegions
         }
+        if let savedLangs = UserDefaults.standard.stringArray(forKey: Self.preferredRadioLanguagesKey) {
+            let decodedLangs = savedLangs.compactMap { BroadcastLanguage(rawValue: $0) }
+            self.preferredRadioLanguages = decodedLangs.isEmpty ? BroadcastLanguage.defaultLanguages : decodedLangs
+        } else {
+            self.preferredRadioLanguages = BroadcastLanguage.defaultLanguages
+        }
         self.watchableOnly = UserDefaults.standard.bool(forKey: Self.watchableOnlyKey)
 
         if let engineRaw = UserDefaults.standard.string(forKey: Self.preferredEngineKey),
@@ -113,5 +127,29 @@ final class AppStore {
 
     func resetRegionsToDefault() {
         preferredRegions = BroadcastRegion.priorityRegions
+    }
+
+    func toggleRadioLanguage(_ language: BroadcastLanguage) {
+        if let index = preferredRadioLanguages.firstIndex(of: language) {
+            guard preferredRadioLanguages.count > 1 else { return }
+            preferredRadioLanguages.remove(at: index)
+        } else {
+            preferredRadioLanguages.append(language)
+        }
+    }
+
+    func moveRadioLanguages(from source: IndexSet, to destination: Int) {
+        var updated = preferredRadioLanguages
+        let items = source.map { updated[$0] }
+        for index in source.sorted(by: >) {
+            updated.remove(at: index)
+        }
+        let targetIndex = min(destination, updated.count)
+        updated.insert(contentsOf: items, at: targetIndex)
+        preferredRadioLanguages = updated
+    }
+
+    func resetRadioLanguagesToDefault() {
+        preferredRadioLanguages = BroadcastLanguage.defaultLanguages
     }
 }

@@ -44,23 +44,96 @@ enum MatchupTextParser {
         "los angeles dodgers": ["los angeles dodgers", "dodgers", "lad"]
     ]
 
-    static func matchesEventTitle(_ eventTitle: String, againstChannelName channelName: String) -> Bool {
-        let foldedTitle = normalizeText(eventTitle)
-        let foldedChannel = normalizeText(channelName)
-        guard !foldedTitle.isEmpty, !foldedChannel.isEmpty else { return false }
-
-        if let (sideA, sideB) = splitMatchup(foldedTitle) {
-            return sideMatches(sideA, in: foldedChannel) && sideMatches(sideB, in: foldedChannel)
+    struct EventTitleQuery: Sendable {
+        private enum Mode: Sendable {
+            case empty
+            case matchup(sideANeedles: [String], sideBNeedles: [String])
+            case significantTokens([String])
         }
 
-        let significantTokens = foldedTitle
-            .split(separator: " ")
-            .map(String.init)
-            .filter { $0.count >= 4 && !stopWords.contains($0) }
+        private let mode: Mode
 
-        guard significantTokens.count >= 2 else { return false }
-        let hitCount = significantTokens.count(where: { foldedChannel.contains($0) })
-        return hitCount >= 2
+        init(eventTitle: String) {
+            let foldedTitle = MatchupTextParser.normalizeText(eventTitle)
+            guard !foldedTitle.isEmpty else {
+                self.mode = .empty
+                return
+            }
+
+            if let (sideA, sideB) = MatchupTextParser.splitMatchup(foldedTitle) {
+                self.mode = .matchup(
+                    sideANeedles: Self.buildSideNeedles(for: sideA),
+                    sideBNeedles: Self.buildSideNeedles(for: sideB)
+                )
+                return
+            }
+
+            let significant = foldedTitle
+                .split(separator: " ")
+                .map(String.init)
+                .filter { $0.count >= 4 && !MatchupTextParser.stopWords.contains($0) }
+            if significant.count >= 2 {
+                self.mode = .significantTokens(significant)
+            } else {
+                self.mode = .empty
+            }
+        }
+
+        func matches(normalizedChannelText: String) -> Bool {
+            guard !normalizedChannelText.isEmpty else { return false }
+            switch mode {
+            case .empty:
+                return false
+            case .matchup(let sideANeedles, let sideBNeedles):
+                return sideANeedles.contains(where: { normalizedChannelText.contains($0) }) &&
+                    sideBNeedles.contains(where: { normalizedChannelText.contains($0) })
+            case .significantTokens(let tokens):
+                return tokens.count(where: { normalizedChannelText.contains($0) }) >= 2
+            }
+        }
+
+        func hasConflictingMatchup(
+            epgTitle: String,
+            normalizedEPGTitle: String? = nil,
+            epgHasMatchupSeparator: Bool? = nil
+        ) -> Bool {
+            let hasSeparator = epgHasMatchupSeparator
+                ?? (MatchupTextParser.splitMatchup(MatchupTextParser.normalizeRawSpacing(epgTitle)) != nil)
+            guard hasSeparator else { return false }
+            let resolvedNormalized = normalizedEPGTitle ?? MatchupTextParser.normalizeText(epgTitle)
+            return !matches(normalizedChannelText: resolvedNormalized)
+        }
+
+        private static func buildSideNeedles(for side: String) -> [String] {
+            var needles: [String] = []
+            var seen = Set<String>()
+            func appendUnique(_ needle: String) {
+                guard !needle.isEmpty, seen.insert(needle).inserted else { return }
+                needles.append(needle)
+            }
+
+            appendUnique(side)
+            for (canonical, aliases) in MatchupTextParser.teamAliasMap {
+                if side == canonical || aliases.contains(side) || aliases.contains(where: { side.hasSuffix(" \($0)") }) {
+                    for alias in aliases {
+                        appendUnique(alias)
+                    }
+                }
+            }
+            let tokens = side
+                .split(separator: " ")
+                .map(String.init)
+                .filter { $0.count >= 4 && !MatchupTextParser.stopWords.contains($0) }
+            if let strongest = tokens.max(by: { $0.count < $1.count }) {
+                appendUnique(strongest)
+            }
+            return needles
+        }
+    }
+
+    static func matchesEventTitle(_ eventTitle: String, againstChannelName channelName: String) -> Bool {
+        let query = EventTitleQuery(eventTitle: eventTitle)
+        return query.matches(normalizedChannelText: normalizeText(channelName))
     }
 
     static func containsMatchupSeparator(_ text: String) -> Bool {
@@ -161,7 +234,7 @@ enum MatchupTextParser {
         return false
     }
 
-    private static func normalizeText(_ input: String) -> String {
+    static func normalizeText(_ input: String) -> String {
         let folded = input
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
             .lowercased()

@@ -2,7 +2,6 @@ import SwiftUI
 
 struct SportFilterBar: View {
     let editorsPicksCount: Int
-    let allEventsCount: Int
     let sportCounts: [(sport: String, count: Int)]
     @Binding var selectedFilter: HomeFeedFilter
     var horizontalPadding: Double = Theme.screenPadding
@@ -34,13 +33,6 @@ struct SportFilterBar: View {
                     .padding(.horizontal, 2)
                 #endif
 
-                SportFilterPill(
-                    title: "All",
-                    count: allEventsCount,
-                    isSelected: selectedFilter == .all,
-                    action: { selectedFilter = .all }
-                )
-
                 ForEach(sportCounts, id: \.sport) { entry in
                     SportFilterPill(
                         title: entry.sport,
@@ -48,7 +40,7 @@ struct SportFilterBar: View {
                         isSelected: selectedFilter == .sport(entry.sport),
                         action: {
                             let target = HomeFeedFilter.sport(entry.sport)
-                            selectedFilter = selectedFilter == target ? .all : target
+                            selectedFilter = selectedFilter == target ? .editorsPicks : target
                         }
                     )
                 }

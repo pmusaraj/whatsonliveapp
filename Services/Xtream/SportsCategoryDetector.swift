@@ -95,4 +95,36 @@ enum SportsCategoryDetector {
 
         return words.contains(where: { targetCountryTokens.contains($0) })
     }
+
+    static func isRadioCategory(_ categoryName: String) -> Bool {
+        if isAdultCategory(categoryName) {
+            return false
+        }
+
+        let folded = categoryName
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+        let words = folded
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+
+        if words.contains("radio") || words.contains("audio") {
+            return true
+        }
+        if words.contains("fm") {
+            let hasContext = words.contains(where: { targetCountryTokens.contains($0) }) ||
+                sportsKeywords.contains(where: { folded.contains($0) })
+            return hasContext
+        }
+        return false
+    }
+
+    static func isAudioStreamURL(_ urlString: String) -> Bool {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed) else {
+            return false
+        }
+        let ext = url.pathExtension.lowercased()
+        return ["mp3", "aac", "ogg", "opus", "flac", "m4a", "pls"].contains(ext)
+    }
 }

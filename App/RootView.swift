@@ -3,7 +3,7 @@ import SwiftUI
 
 struct RootView: View {
     private static let normalizerVersionKey = "whatsonlive.normalizerVersion"
-    private static let currentNormalizerVersion = 2
+    private static let currentNormalizerVersion = 3
     private static let autoRefreshPolicy = AutoRefreshPolicy()
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -14,6 +14,7 @@ struct RootView: View {
     @Environment(ServerStore.self) private var serverStore
     @Environment(CloudSyncStore.self) private var cloudSyncStore
     @Environment(SportsGridStore.self) private var sportsGridStore
+    @Environment(RadioGridStore.self) private var radioGridStore
     @Environment(PlayerStore.self) private var playerStore
 
     @Query(sort: \XtreamServer.createdAt) private var servers: [XtreamServer]
@@ -28,7 +29,7 @@ struct RootView: View {
     #if !os(tvOS)
     @State private var navigationPath = NavigationPath()
     @State private var scrolledTab: AppTab? = .live
-    @State private var scrollProgress: Double = 0
+    @State private var pagerScrollState = PagerScrollState()
     @State private var lastPagerWidth: CGFloat = 0
     @State private var suppressScrollTabSyncUntil: ContinuousClock.Instant?
 
@@ -62,25 +63,41 @@ struct RootView: View {
                 let savedVersion = UserDefaults.standard.integer(forKey: Self.normalizerVersionKey)
                 if savedVersion < Self.currentNormalizerVersion {
                     if !servers.isEmpty {
-                        serverStore.reNormalizeStoredData(
-                            modelContext: modelContext,
-                            enableNewlyDetectedCategories: true
-                        )
+                        if savedVersion < 2 {
+                            await serverStore.reNormalizeStoredData(
+                                modelContext: modelContext,
+                                enableNewlyDetectedCategories: true,
+                                notifyChanges: false
+                            )
+                        } else {
+                            await serverStore.backfillRadioMetadata(
+                                modelContext: modelContext,
+                                notifyChanges: false
+                            )
+                        }
                     }
                     UserDefaults.standard.set(Self.currentNormalizerVersion, forKey: Self.normalizerVersionKey)
                 }
 
-                let inputs = serverStore.matchingInputs(modelContext: modelContext)
+                let bundle = serverStore.matchingInputsBundle(modelContext: modelContext)
                 let epgByKey = serverStore.epgProgramsByKey(modelContext: modelContext)
-                await sportsGridStore.refreshFeed(
+                async let sportsRefresh: Void = sportsGridStore.refreshFeed(
                     forceRefresh: false,
-                    channels: inputs.channels,
-                    serversByID: inputs.serversByID,
+                    channels: bundle.tvChannels,
+                    serversByID: bundle.serversByID,
                     preferredRegions: appStore.preferredRegions,
                     epgProgramsByKey: epgByKey,
                     prioritizeLiveEvents: true,
-                    homeFilter: appStore.selectedHomeFilter
+                    homeFilter: appStore.selectedHomeFilter,
+                    deferCollapsedUpcoming: !appStore.watchableOnly
                 )
+                async let radioRefresh: Void = radioGridStore.refreshFeed(
+                    forceRefresh: false,
+                    channels: bundle.radioChannels,
+                    serversByID: bundle.serversByID,
+                    preferredLanguages: appStore.preferredRadioLanguages
+                )
+                _ = await (sportsRefresh, radioRefresh)
                 hasCompletedInitialLoad = true
 
                 await cloudSyncStore.syncNow(
@@ -91,12 +108,13 @@ struct RootView: View {
                 await refreshStaleServerDataIfAllowed()
             }
             .onChange(of: scenePhase) {
-                #if !os(tvOS)
                 if scenePhase == .background {
+                    #if !os(tvOS)
                     playerStore.handleAppDidEnterBackground()
+                    #endif
+                    BackgroundRefreshManager.shared.scheduleDailyHomeRefresh()
                     return
                 }
-                #endif
                 guard scenePhase == .active, hasCompletedInitialLoad else { return }
                 scheduleForegroundRefresh()
             }
@@ -174,7 +192,7 @@ struct RootView: View {
                     FloatingLiquidGlassTabBar(
                         tabs: AppTab.iOSOrderedTabs,
                         selectedTab: appStore.selectedTab,
-                        scrollProgress: scrollProgress,
+                        scrollState: pagerScrollState,
                         isCompact: false,
                         onSelect: selectTab
                     )
@@ -224,7 +242,7 @@ struct RootView: View {
                                 geo.containerSize.width > 0 ? geo.contentOffset.x / geo.containerSize.width : 0
                             } action: { _, newValue in
                                 guard !shouldIgnorePagerScrollSync else { return }
-                                scrollProgress = newValue
+                                pagerScrollState.progress = newValue
                             }
                             .onAppear {
                                 if pageWidth > 0 {
@@ -236,7 +254,7 @@ struct RootView: View {
                                 if lastPagerWidth > 0 && abs(newWidth - lastPagerWidth) > 0.5 {
                                     suppressScrollTabSyncUntil = ContinuousClock.now + .milliseconds(400)
                                     scrolledTab = appStore.selectedTab
-                                    scrollProgress = Double(appStore.selectedTab.pageIndex ?? 0)
+                                    pagerScrollState.progress = Double(appStore.selectedTab.pageIndex ?? 0)
                                 }
                                 lastPagerWidth = newWidth
                             }
@@ -247,7 +265,7 @@ struct RootView: View {
                             FloatingLiquidGlassTabBar(
                                 tabs: AppTab.iOSOrderedTabs,
                                 selectedTab: appStore.selectedTab,
-                                scrollProgress: scrollProgress,
+                                scrollState: pagerScrollState,
                                 isCompact: true,
                                 onSelect: selectTab
                             )
@@ -261,7 +279,7 @@ struct RootView: View {
             .sensoryFeedback(.selection, trigger: appStore.selectedTab)
             .onAppear {
                 scrolledTab = appStore.selectedTab
-                scrollProgress = Double(appStore.selectedTab.pageIndex ?? 0)
+                pagerScrollState.progress = Double(appStore.selectedTab.pageIndex ?? 0)
             }
             .onChange(of: scrolledTab) {
                 if shouldIgnorePagerScrollSync {
@@ -309,6 +327,8 @@ struct RootView: View {
                 switch route {
                 case .preferredRegions:
                     PreferredRegionsView()
+                case .radioLanguages:
+                    RadioLanguagesView()
                 case .serverDetail(let serverID):
                     ServerDetailView(serverID: serverID)
                 case .categories(let serverID):
@@ -375,17 +395,26 @@ struct RootView: View {
 
     private var rematchKey: String {
         let regions = appStore.preferredRegions.map(\.rawValue).joined(separator: ",")
-        return "\(serverStore.matchingRevision)|\(regions)"
+        let radioLangs = appStore.preferredRadioLanguages.map(\.rawValue).joined(separator: ",")
+        return "\(serverStore.matchingRevision)|\(regions)|\(radioLangs)"
     }
 
     private func rematchAll() async {
-        let inputs = serverStore.matchingInputs(modelContext: modelContext)
+        let bundle = serverStore.matchingInputsBundle(modelContext: modelContext)
         let epgByKey = serverStore.epgProgramsByKey(modelContext: modelContext)
         await sportsGridStore.rematchChannels(
-            channels: inputs.channels,
-            serversByID: inputs.serversByID,
+            channels: bundle.tvChannels,
+            serversByID: bundle.serversByID,
             preferredRegions: appStore.preferredRegions,
-            epgProgramsByKey: epgByKey
+            epgProgramsByKey: epgByKey,
+            prioritizeLiveEvents: true,
+            homeFilter: appStore.selectedHomeFilter,
+            deferCollapsedUpcoming: !appStore.watchableOnly
+        )
+        await radioGridStore.rematch(
+            channels: bundle.radioChannels,
+            serversByID: bundle.serversByID,
+            preferredLanguages: appStore.preferredRadioLanguages
         )
     }
 
@@ -404,15 +433,35 @@ struct RootView: View {
             serverStore: serverStore
         )
 
-        let inputs = serverStore.matchingInputs(modelContext: modelContext)
-        let epgByKey = serverStore.epgProgramsByKey(modelContext: modelContext)
-        await sportsGridStore.refreshFeedIfStale(
-            policy: Self.autoRefreshPolicy,
-            channels: inputs.channels,
-            serversByID: inputs.serversByID,
-            preferredRegions: appStore.preferredRegions,
-            epgProgramsByKey: epgByKey
-        )
+        let now = Date.now
+        let needsSportsRefresh = sportsGridStore.shouldRefreshFeed(policy: Self.autoRefreshPolicy, now: now)
+        let needsRadioRefresh = radioGridStore.isStale(now: now)
+
+        if needsSportsRefresh || needsRadioRefresh {
+            let bundle = serverStore.matchingInputsBundle(modelContext: modelContext)
+            if needsSportsRefresh {
+                let epgByKey = serverStore.epgProgramsByKey(modelContext: modelContext)
+                await sportsGridStore.refreshFeedIfStale(
+                    policy: Self.autoRefreshPolicy,
+                    now: now,
+                    channels: bundle.tvChannels,
+                    serversByID: bundle.serversByID,
+                    preferredRegions: appStore.preferredRegions,
+                    epgProgramsByKey: epgByKey,
+                    prioritizeLiveEvents: true,
+                    homeFilter: appStore.selectedHomeFilter,
+                    deferCollapsedUpcoming: !appStore.watchableOnly
+                )
+            }
+            if needsRadioRefresh {
+                await radioGridStore.refreshIfStale(
+                    now: now,
+                    channels: bundle.radioChannels,
+                    serversByID: bundle.serversByID,
+                    preferredLanguages: appStore.preferredRadioLanguages
+                )
+            }
+        }
 
         await refreshStaleServerDataIfAllowed()
     }

@@ -8,6 +8,30 @@ struct M3UEntry: Sendable, Equatable {
     let tvgID: String
     let tvgLogo: String
     let userAgent: String
+    let isRadio: Bool
+    let language: String
+
+    init(
+        streamID: Int,
+        name: String,
+        streamURL: String,
+        groupTitle: String,
+        tvgID: String,
+        tvgLogo: String,
+        userAgent: String,
+        isRadio: Bool = false,
+        language: String = ""
+    ) {
+        self.streamID = streamID
+        self.name = name
+        self.streamURL = streamURL
+        self.groupTitle = groupTitle
+        self.tvgID = tvgID
+        self.tvgLogo = tvgLogo
+        self.userAgent = userAgent
+        self.isRadio = isRadio
+        self.language = language
+    }
 }
 
 struct M3UPlaylist: Sendable, Equatable {
@@ -23,33 +47,34 @@ enum M3UParser {
         var tvgLogo: String = ""
         var groupTitle: String = ""
         var userAgent: String = ""
+        var isRadioExplicit: Bool = false
+        var language: String = ""
     }
 
     static func parse(_ content: String) -> M3UPlaylist {
-        var text = content
-        if text.hasPrefix("\u{FEFF}") {
-            text.removeFirst()
+        var slice = content[...]
+        if slice.hasPrefix("\u{FEFF}") {
+            slice = slice.dropFirst()
         }
-        text = text.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
 
         var detectedEPGURL: String?
         var entries: [M3UEntry] = []
         var pending = PendingMetadata()
         var usedStreamIDs = Set<Int>()
+        var radioCategoryCache: [String: Bool] = [:]
 
-        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        for rawLine in slice.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
 
             if line.hasPrefix("#") {
-                if line.uppercased().hasPrefix("#EXTM3U") {
+                if hasASCIIPrefix(line, "#EXTM3U") {
                     if detectedEPGURL == nil {
                         let attrs = parseAttributes(in: String(line.dropFirst(7)))
                         let rawEPG = attrs["url-tvg"] ?? attrs["x-tvg-url"] ?? ""
                         detectedEPGURL = firstValidHTTPURL(fromCommaSeparated: rawEPG)
                     }
-                } else if line.uppercased().hasPrefix("#EXTINF:") {
+                } else if hasASCIIPrefix(line, "#EXTINF:") {
                     let payload = String(line.dropFirst(8))
                     let (headerPart, displayName) = splitOnFirstUnquotedComma(payload)
                     let attrs = parseAttributes(in: headerPart)
@@ -59,15 +84,22 @@ enum M3UParser {
                     if let group = attrs["group-title"]?.trimmingCharacters(in: .whitespacesAndNewlines), !group.isEmpty {
                         pending.groupTitle = group
                     }
+                    let radioAttr = attrs["radio"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                    pending.isRadioExplicit = ["true", "1", "yes"].contains(radioAttr)
+                    let rawLang = (attrs["tvg-language"] ?? attrs["language"] ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !rawLang.isEmpty {
+                        pending.language = rawLang
+                    }
                     let cleanDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
                     pending.name = cleanDisplay.isEmpty ? pending.tvgName : cleanDisplay
-                } else if line.uppercased().hasPrefix("#EXTGRP:") {
+                } else if hasASCIIPrefix(line, "#EXTGRP:") {
                     if pending.groupTitle.isEmpty {
                         pending.groupTitle = String(line.dropFirst(8)).trimmingCharacters(in: .whitespacesAndNewlines)
                     }
-                } else if line.uppercased().hasPrefix("#EXTVLCOPT:") {
+                } else if hasASCIIPrefix(line, "#EXTVLCOPT:") {
                     let opt = String(line.dropFirst(11)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if opt.lowercased().hasPrefix("http-user-agent=") {
+                    if hasASCIIPrefix(opt, "HTTP-USER-AGENT=") {
                         let rawUA = String(opt.dropFirst("http-user-agent=".count))
                         let cleanUA = stripSurroundingQuotes(rawUA).trimmingCharacters(in: .whitespacesAndNewlines)
                         if !cleanUA.isEmpty {
@@ -95,6 +127,19 @@ enum M3UParser {
             }
 
             let streamID = stableStreamID(for: cleanURLString, usedIDs: &usedStreamIDs)
+            let isRadioCategory: Bool
+            if pending.groupTitle.isEmpty {
+                isRadioCategory = false
+            } else if let cached = radioCategoryCache[pending.groupTitle] {
+                isRadioCategory = cached
+            } else {
+                let detected = SportsCategoryDetector.isRadioCategory(pending.groupTitle)
+                radioCategoryCache[pending.groupTitle] = detected
+                isRadioCategory = detected
+            }
+            let inferredRadio = pending.isRadioExplicit
+                || isRadioCategory
+                || SportsCategoryDetector.isAudioStreamURL(cleanURLString)
             entries.append(
                 M3UEntry(
                     streamID: streamID,
@@ -103,7 +148,9 @@ enum M3UParser {
                     groupTitle: pending.groupTitle,
                     tvgID: pending.tvgID,
                     tvgLogo: pending.tvgLogo,
-                    userAgent: effectiveUA
+                    userAgent: effectiveUA,
+                    isRadio: inferredRadio,
+                    language: pending.language
                 )
             )
         }
@@ -260,5 +307,25 @@ enum M3UParser {
             candidate = candidate == Int.max ? 1 : candidate + 1
         }
         return candidate
+    }
+
+    private static func hasASCIIPrefix(_ text: String, _ uppercasePrefix: String) -> Bool {
+        let textUTF8 = text.utf8
+        let prefixUTF8 = uppercasePrefix.utf8
+        guard textUTF8.count >= prefixUTF8.count else { return false }
+        var tIndex = textUTF8.startIndex
+        var pIndex = prefixUTF8.startIndex
+        while pIndex < prefixUTF8.endIndex {
+            var byte = textUTF8[tIndex]
+            if byte >= 97 && byte <= 122 {
+                byte &-= 32
+            }
+            if byte != prefixUTF8[pIndex] {
+                return false
+            }
+            tIndex = textUTF8.index(after: tIndex)
+            pIndex = prefixUTF8.index(after: pIndex)
+        }
+        return true
     }
 }

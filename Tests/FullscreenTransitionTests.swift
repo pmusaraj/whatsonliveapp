@@ -562,6 +562,229 @@ struct FullscreenTransitionTests {
         #expect(!counts.contains(where: { $0.sport == "PPV" }))
     }
 
+    @Test("PlayerStore detects audio-only playback across radio, URL, and telemetry signals and blocks fullscreen")
+    func audioOnlyDetectionAndFullscreenBlock() async {
+        let mock = MockPlaybackEngine(engineType: .avPlayer)
+        let store = PlayerStore(
+            initialEngineType: .avPlayer,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            engineFactory: { _ in mock }
+        )
+        let server = makeServer()
+        let controller = FullscreenPresentationController()
+
+        // 1. Standard video channel is not audio-only and allows fullscreen.
+        let tvChannel = makeMatchedChannel(serverID: server.id, streamID: 701, name: "Sky Sports Main Event")
+        store.zap(to: tvChannel, server: server, engineType: .avPlayer, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing }
+        #expect(!store.isPlayingAudioOnly)
+
+        // 2. Explicit radio channel is audio-only and blocks fullscreen.
+        var radioSnapshot = tvChannel.channel
+        radioSnapshot.isRadio = true
+        let radioChannel = MatchedChannel(
+            id: "match:702",
+            channel: radioSnapshot,
+            serverName: tvChannel.serverName,
+            serverColorToken: tvChannel.serverColorToken,
+            preferredFormat: tvChannel.preferredFormat,
+            matchTier: tvChannel.matchTier,
+            matchReason: tvChannel.matchReason,
+            score: tvChannel.score
+        )
+        store.zap(to: radioChannel, server: server, engineType: .avPlayer, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing }
+        #expect(store.isPlayingAudioOnly)
+
+        controller.enterFullscreen(playerStore: store, isManual: true)
+        #expect(!controller.isFullscreenPresented)
+        #expect(!store.isFullscreen)
+
+        // 3. Audio file extension marks playback as audio-only even without isRadio flag.
+        let mp3Snapshot = LiveChannelSnapshot(
+            id: "\(server.id.uuidString):703",
+            serverID: server.id,
+            streamID: 703,
+            name: "talkSPORT",
+            normalizedName: "talksport",
+            canonicalNetworkID: nil,
+            region: .uk,
+            resolutionTier: .unknown,
+            fpsHint: nil,
+            isRaw: false,
+            isBackup: false,
+            isEventChannel: false,
+            categoryID: "99",
+            categoryName: "News",
+            epgChannelID: "",
+            iconURL: "",
+            isFavorite: false,
+            directStreamURL: "https://radio.example.com/live/stream.mp3"
+        )
+        let mp3Channel = MatchedChannel(
+            id: "match:703",
+            channel: mp3Snapshot,
+            serverName: "Radio",
+            serverColorToken: .blue,
+            preferredFormat: .m3u8,
+            matchTier: tvChannel.matchTier,
+            matchReason: "Audio stream",
+            score: 100
+        )
+        store.zap(to: mp3Channel, server: server, engineType: .avPlayer, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing }
+        #expect(store.isPlayingAudioOnly)
+
+        // 4. Audio-only telemetry requires two consecutive audio-only samples while playing/paused.
+        let hlsTV = makeMatchedChannel(serverID: server.id, streamID: 704, name: "BBC Live Audio")
+        store.zap(to: hlsTV, server: server, engineType: .avPlayer, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing }
+        #expect(!store.isPlayingAudioOnly)
+        let audioOnlySample = StreamTelemetry(
+            width: 0,
+            height: 0,
+            fps: 0,
+            videoCodec: nil,
+            audioCodec: "AAC",
+            videoBitrateKbps: nil,
+            engineName: "AVPlayer"
+        )
+        store.engineDidUpdateTelemetry(audioOnlySample)
+        #expect(!store.isPlayingAudioOnly)
+        store.engineDidUpdateTelemetry(audioOnlySample)
+        #expect(store.isPlayingAudioOnly)
+
+        // 5. Video stream stays video (does NOT collapse) while connecting/buffering or when hasVideoTrack is true.
+        let loadingMock = MockPlaybackEngine(engineType: .avPlayer)
+        loadingMock.autoEmitPlayingOnLoad = false
+        let loadingStore = PlayerStore(
+            initialEngineType: .avPlayer,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            engineFactory: { _ in loadingMock }
+        )
+        let daznTV = makeMatchedChannel(serverID: server.id, streamID: 705, name: "DE- DAZN 2")
+        loadingStore.zap(to: daznTV, server: server, engineType: .avPlayer, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { loadingStore.playbackState == .connecting }
+
+        loadingStore.engineDidUpdateTelemetry(
+            StreamTelemetry(
+                width: 0,
+                height: 0,
+                fps: 0,
+                videoCodec: nil,
+                audioCodec: "AC-3",
+                videoBitrateKbps: nil,
+                engineName: "AVPlayer",
+                hasVideoTrack: false
+            )
+        )
+        #expect(!loadingStore.isPlayingAudioOnly)
+
+        loadingStore.engineDidUpdateState(.buffering)
+        #expect(!loadingStore.isPlayingAudioOnly)
+
+        loadingStore.engineDidUpdateState(.playing)
+        loadingStore.engineDidUpdateTelemetry(
+            StreamTelemetry(
+                width: 0,
+                height: 0,
+                fps: 0,
+                videoCodec: nil,
+                audioCodec: "AC-3",
+                videoBitrateKbps: nil,
+                engineName: "AVPlayer",
+                hasVideoTrack: true
+            )
+        )
+        #expect(!loadingStore.isPlayingAudioOnly)
+
+        // Explicit radio channel still renders compact audio while connecting.
+        loadingStore.zap(to: radioChannel, server: server, engineType: .avPlayer, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { loadingStore.playbackState == .connecting }
+        #expect(loadingStore.isPlayingAudioOnly)
+    }
+
+    @Test("FullscreenPresentationController watchdog rolls back declined cover presentation")
+    func watchdogRollsBackDeclinedCoverPresentation() async {
+        let mock = MockPlaybackEngine(engineType: .avPlayer)
+        let store = PlayerStore(
+            initialEngineType: .avPlayer,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            engineFactory: { _ in mock }
+        )
+
+        let server = makeServer()
+        let channel = makeMatchedChannel(serverID: server.id, streamID: 706, name: "Sky Sports Football")
+        store.zap(to: channel, server: server, engineType: .avPlayer, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing }
+
+        let controller = FullscreenPresentationController(presentationTimeout: .milliseconds(50))
+        controller.enterFullscreen(playerStore: store, isManual: true)
+        #expect(controller.isFullscreenPresented)
+        #expect(store.isFullscreen)
+        #expect(store.isTransitioningFullscreen)
+
+        await waitUntil { !controller.isFullscreenPresented }
+        #expect(!controller.isFullscreenCoverActive)
+        #expect(!store.isFullscreen)
+        #expect(!store.isTransitioningFullscreen)
+    }
+
+    @Test("VideoRenderHostView.detachHost rescues renderView during fullscreen exit")
+    func detachHostRescuesRenderViewDuringFullscreenExit() async throws {
+        let scene = try #require(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+
+        let anchorHost = VideoRenderHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        let fullscreenHost = VideoRenderHostView(frame: CGRect(x: 0, y: 0, width: 844, height: 390))
+        window.addSubview(anchorHost)
+        window.addSubview(fullscreenHost)
+        defer {
+            anchorHost.removeFromSuperview()
+            fullscreenHost.removeFromSuperview()
+        }
+
+        let mock = MockPlaybackEngine(engineType: .vlc)
+        let store = PlayerStore(
+            initialEngineType: .vlc,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            engineFactory: { _ in mock }
+        )
+        store.registerPiPAnchorHost(anchorHost)
+
+        var detachCallCount = 0
+        fullscreenHost.onWillDetachFromWindow = { [weak store] host in
+            detachCallCount += 1
+            store?.rescueRenderViewToPiPAnchorIfNeeded(from: host)
+        }
+
+        let server = makeServer()
+        let channel = makeMatchedChannel(serverID: server.id, streamID: 707, name: "ESPN UK")
+        store.zap(to: channel, server: server, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing }
+
+        store.beginFullscreenEnter()
+        fullscreenHost.attach(mock.renderView)
+        store.completeFullscreenEnter()
+        #expect(mock.renderView.superview === fullscreenHost)
+
+        store.beginFullscreenExit()
+        fullscreenHost.detachHost()
+        #expect(detachCallCount == 1)
+        #expect(mock.renderView.superview === anchorHost)
+
+        // Removing the view afterward must not re-fire the cleared callback.
+        fullscreenHost.removeFromSuperview()
+        #expect(detachCallCount == 1)
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(2),
         condition: @MainActor () -> Bool

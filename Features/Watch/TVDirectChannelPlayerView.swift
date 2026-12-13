@@ -3,7 +3,6 @@ import SwiftData
 import SwiftUI
 
 struct TVDirectChannelPlayerView: View {
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @Environment(AppStore.self) private var appStore
     @Environment(ServerStore.self) private var serverStore
@@ -42,18 +41,23 @@ struct TVDirectChannelPlayerView: View {
         )
         .task(id: session.id) {
             channels = session.channels
+            guard serversByID[session.initialChannel.channel.serverID] != nil else {
+                closePlayer()
+                return
+            }
             playerStore.isFullscreen = true
             selectChannel(session.initialChannel)
         }
         .onDisappear {
-            playerStore.stop()
+            if playerStore.playbackState != .idle || playerStore.isFullscreen {
+                playerStore.stop()
+            }
         }
     }
 
     private func closePlayer() {
-        playerStore.isFullscreen = false
+        playerStore.stop()
         onDismiss()
-        dismiss()
     }
 
     private func selectChannel(_ channel: MatchedChannel) {

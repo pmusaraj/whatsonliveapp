@@ -17,7 +17,18 @@ final class SportsGridStore {
     private(set) var isMatchingChannels = false
     private(set) var isMatchingUpcomingChannels = false
     private(set) var hasCompletedInitialMatch = false
+    private(set) var hasDeferredUpcomingMatches = false
     private(set) var resolvedEventIDs: Set<String> = []
+    private(set) var matchRevision = 0
+
+    private struct DeferredUpcomingMatch {
+        let generation: Int
+        let events: [SportsEvent]
+        let channels: [LiveChannelSnapshot]
+        let serversByID: [UUID: ServerSummary]
+        let preferredRegions: [BroadcastRegion]
+        let epgProgramsByKey: [String: [EPGProgramSnapshot]]
+    }
 
     var isResolvingChannels: Bool {
         isMatchingChannels || isMatchingUpcomingChannels || !hasCompletedInitialMatch
@@ -34,6 +45,7 @@ final class SportsGridStore {
     @ObservationIgnored private var lastAutoRefreshFailureAt: Date?
     @ObservationIgnored private var matchGeneration = 0
     @ObservationIgnored private var upcomingMatchTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingDeferredUpcomingMatch: DeferredUpcomingMatch?
 
     init(feedClient: HeyWhatsOnClient = HeyWhatsOnClient()) {
         self.feedClient = feedClient
@@ -47,6 +59,7 @@ final class SportsGridStore {
         epgProgramsByKey: [String: [EPGProgramSnapshot]] = [:],
         prioritizeLiveEvents: Bool = false,
         homeFilter: HomeFeedFilter = .all,
+        deferCollapsedUpcoming: Bool = false,
         now: Date = .now
     ) async {
         isLoading = true
@@ -60,15 +73,19 @@ final class SportsGridStore {
 
             let (aliases, liveSports, picksResult) = await (aliasesTask, liveSportsTask, picksOutcome)
             if !aliases.isEmpty {
-                NetworkAliasRegistry.installRemoteAliases(aliases)
+                await Task.detached(priority: .utility) {
+                    NetworkAliasRegistry.installRemoteAliases(aliases)
+                }.value
                 hasLoadedRemoteAliases = true
             }
 
+            let resolvedRefreshDate: Date
             if let liveSports, !liveSports.events.isEmpty {
                 let picks = try? picksResult.get()
                 baseEditorsPicks = picks?.events ?? []
                 basePremiumEvents = liveSports.events
                 feedGeneratedAt = liveSports.generatedAt ?? picks?.generatedAt
+                resolvedRefreshDate = liveSports.fetchedAt
             } else {
                 let result = try picksResult.get()
                 let premium = await feedClient.fetchPremiumSportsEvents(
@@ -78,6 +95,7 @@ final class SportsGridStore {
                 baseEditorsPicks = result.events
                 basePremiumEvents = premium
                 feedGeneratedAt = result.generatedAt
+                resolvedRefreshDate = result.fetchedAt
             }
 
             await rematchChannels(
@@ -87,13 +105,40 @@ final class SportsGridStore {
                 epgProgramsByKey: epgProgramsByKey,
                 prioritizeLiveEvents: prioritizeLiveEvents,
                 homeFilter: homeFilter,
+                deferCollapsedUpcoming: deferCollapsedUpcoming,
                 now: now
             )
-            lastRefreshedAt = .now
+            lastRefreshedAt = resolvedRefreshDate
             lastAutoRefreshFailureAt = nil
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    struct GridDisplaySnapshot {
+        let editorsPicksCount: Int
+        let allEventsCount: Int
+        let allLiveCount: Int
+        let sportCounts: [(sport: String, count: Int)]
+        let liveEvents: [SportsEvent]
+        let soonEvents: [SportsEvent]
+        let laterEvents: [SportsEvent]
+        let laterEventsCount: Int
+        let isUpcomingCollapsed: Bool
+    }
+
+    func shouldRefreshFeed(
+        policy: AutoRefreshPolicy = AutoRefreshPolicy(),
+        now: Date = .now
+    ) -> Bool {
+        guard !isLoading else { return false }
+        if let lastFailure = lastAutoRefreshFailureAt {
+            let elapsed = now.timeIntervalSince(lastFailure)
+            if elapsed >= 0 && elapsed < 60 && !events.isEmpty {
+                return false
+            }
+        }
+        return policy.shouldRefreshSportsFeed(lastRefreshedAt: lastRefreshedAt, now: now)
     }
 
     @discardableResult
@@ -103,25 +148,25 @@ final class SportsGridStore {
         channels: [LiveChannelSnapshot],
         serversByID: [UUID: ServerSummary],
         preferredRegions: [BroadcastRegion],
-        epgProgramsByKey: [String: [EPGProgramSnapshot]] = [:]
+        epgProgramsByKey: [String: [EPGProgramSnapshot]] = [:],
+        prioritizeLiveEvents: Bool = false,
+        homeFilter: HomeFeedFilter = .all,
+        deferCollapsedUpcoming: Bool = false
     ) async -> Bool {
-        guard !isLoading else { return false }
-        if let lastFailure = lastAutoRefreshFailureAt {
-            let elapsed = now.timeIntervalSince(lastFailure)
-            if elapsed >= 0 && elapsed < 60 && !events.isEmpty {
-                return false
-            }
-        }
-        guard policy.shouldRefreshSportsFeed(lastRefreshedAt: lastRefreshedAt, now: now) else {
+        guard shouldRefreshFeed(policy: policy, now: now) else {
             return false
         }
 
         await refreshFeed(
-            forceRefresh: false,
+            forceRefresh: true,
             channels: channels,
             serversByID: serversByID,
             preferredRegions: preferredRegions,
-            epgProgramsByKey: epgProgramsByKey
+            epgProgramsByKey: epgProgramsByKey,
+            prioritizeLiveEvents: prioritizeLiveEvents,
+            homeFilter: homeFilter,
+            deferCollapsedUpcoming: deferCollapsedUpcoming,
+            now: now
         )
 
         if errorMessage != nil {
@@ -146,12 +191,15 @@ final class SportsGridStore {
         epgProgramsByKey: [String: [EPGProgramSnapshot]] = [:],
         prioritizeLiveEvents: Bool = false,
         homeFilter: HomeFeedFilter = .all,
+        deferCollapsedUpcoming: Bool = false,
         now: Date = .now
     ) async {
         matchGeneration += 1
         let generation = matchGeneration
         upcomingMatchTask?.cancel()
         upcomingMatchTask = nil
+        pendingDeferredUpcomingMatch = nil
+        hasDeferredUpcomingMatches = false
         isMatchingUpcomingChannels = false
         isMatchingChannels = true
 
@@ -166,6 +214,7 @@ final class SportsGridStore {
         if aggregated.isEmpty || resolvedChannels.isEmpty {
             guard matchGeneration == generation else { return }
             matchedChannelsByEventID = [:]
+            matchRevision += 1
             resolvedEventIDs = Set(aggregated.map(\.id))
             isMatchingChannels = false
             hasCompletedInitialMatch = true
@@ -194,37 +243,53 @@ final class SportsGridStore {
                     }
 
                     matchedChannelsByEventID = liveComputed
+                    matchRevision += 1
                     resolvedEventIDs = liveEventIDs
                     isMatchingChannels = false
-                    isMatchingUpcomingChannels = true
 
-                    upcomingMatchTask = Task(priority: .utility) { [weak self] in
-                        await Task.yield()
-                        guard !Task.isCancelled, let self, self.matchGeneration == generation else { return }
-                        defer {
-                            if self.matchGeneration == generation {
-                                self.isMatchingUpcomingChannels = false
-                                self.upcomingMatchTask = nil
-                            }
+                    let shouldDeferLater = deferCollapsedUpcoming
+                        && SportsGridView.defaultUpcomingCollapsed(liveEventCount: liveSectionEvents.count)
+                    if shouldDeferLater {
+                        let immediateFollowUpEvents = remainingEvents.filter {
+                            $0.isLive(at: now) || $0.isStartingSoon(at: now, withinHours: 3)
                         }
-
-                        let remainingComputed = await self.matcher.match(
-                            events: remainingEvents,
+                        let deferredLaterEvents = remainingEvents.filter {
+                            !$0.isLive(at: now) && !$0.isStartingSoon(at: now, withinHours: 3)
+                        }
+                        if !deferredLaterEvents.isEmpty {
+                            pendingDeferredUpcomingMatch = DeferredUpcomingMatch(
+                                generation: generation,
+                                events: deferredLaterEvents,
+                                channels: resolvedChannels,
+                                serversByID: serversByID,
+                                preferredRegions: preferredRegions,
+                                epgProgramsByKey: epgProgramsByKey
+                            )
+                            hasDeferredUpcomingMatches = true
+                        }
+                        if immediateFollowUpEvents.isEmpty {
+                            hasCompletedInitialMatch = true
+                            return
+                        }
+                        enqueueBackgroundMatch(
+                            events: immediateFollowUpEvents,
                             channels: resolvedChannels,
                             serversByID: serversByID,
                             preferredRegions: preferredRegions,
-                            epgProgramsByKey: epgProgramsByKey
+                            epgProgramsByKey: epgProgramsByKey,
+                            generation: generation
                         )
-                        guard !Task.isCancelled, self.matchGeneration == generation else { return }
-
-                        var merged = self.matchedChannelsByEventID
-                        for (eventID, matched) in remainingComputed {
-                            merged[eventID] = matched
-                        }
-                        self.matchedChannelsByEventID = merged
-                        self.resolvedEventIDs.formUnion(remainingEvents.map(\.id))
-                        self.hasCompletedInitialMatch = true
+                        return
                     }
+
+                    enqueueBackgroundMatch(
+                        events: remainingEvents,
+                        channels: resolvedChannels,
+                        serversByID: serversByID,
+                        preferredRegions: preferredRegions,
+                        epgProgramsByKey: epgProgramsByKey,
+                        generation: generation
+                    )
                     return
                 }
             }
@@ -244,9 +309,71 @@ final class SportsGridStore {
         }
 
         matchedChannelsByEventID = computed
+        matchRevision += 1
         resolvedEventIDs = Set(aggregated.map(\.id))
         isMatchingChannels = false
         hasCompletedInitialMatch = true
+    }
+
+    func matchDeferredUpcomingIfNeeded() {
+        guard let pending = pendingDeferredUpcomingMatch,
+              pending.generation == matchGeneration else {
+            return
+        }
+        pendingDeferredUpcomingMatch = nil
+        hasDeferredUpcomingMatches = false
+        let existingTask = upcomingMatchTask
+        enqueueBackgroundMatch(
+            events: pending.events,
+            channels: pending.channels,
+            serversByID: pending.serversByID,
+            preferredRegions: pending.preferredRegions,
+            epgProgramsByKey: pending.epgProgramsByKey,
+            generation: pending.generation,
+            after: existingTask
+        )
+    }
+
+    private func enqueueBackgroundMatch(
+        events: [SportsEvent],
+        channels: [LiveChannelSnapshot],
+        serversByID: [UUID: ServerSummary],
+        preferredRegions: [BroadcastRegion],
+        epgProgramsByKey: [String: [EPGProgramSnapshot]],
+        generation: Int,
+        after prerequisiteTask: Task<Void, Never>? = nil
+    ) {
+        isMatchingUpcomingChannels = true
+        upcomingMatchTask = Task(priority: .utility) { [weak self] in
+            await prerequisiteTask?.value
+            await Task.yield()
+            guard !Task.isCancelled, let self, self.matchGeneration == generation else { return }
+            self.isMatchingUpcomingChannels = true
+            defer {
+                if self.matchGeneration == generation {
+                    self.isMatchingUpcomingChannels = false
+                    self.upcomingMatchTask = nil
+                }
+            }
+
+            let computed = await self.matcher.match(
+                events: events,
+                channels: channels,
+                serversByID: serversByID,
+                preferredRegions: preferredRegions,
+                epgProgramsByKey: epgProgramsByKey
+            )
+            guard !Task.isCancelled, self.matchGeneration == generation else { return }
+
+            var merged = self.matchedChannelsByEventID
+            for (eventID, matched) in computed {
+                merged[eventID] = matched
+            }
+            self.matchedChannelsByEventID = merged
+            self.matchRevision += 1
+            self.resolvedEventIDs.formUnion(events.map(\.id))
+            self.hasCompletedInitialMatch = true
+        }
     }
 
     func waitForPendingUpcomingMatch() async {
@@ -282,7 +409,9 @@ final class SportsGridStore {
                 isFavorite: channel.isFavorite,
                 directStreamURL: channel.directStreamURL,
                 streamUserAgent: channel.streamUserAgent,
-                resolvedEPGChannelID: channel.resolvedEPGChannelID
+                resolvedEPGChannelID: channel.resolvedEPGChannelID,
+                isRadio: channel.isRadio,
+                languageHint: channel.languageHint
             )
         }
     }
@@ -309,7 +438,9 @@ final class SportsGridStore {
         if forceRefresh || !hasLoadedRemoteAliases {
             let aliases = await feedClient.fetchChannelAliases(forceRefresh: forceRefresh)
             if !aliases.isEmpty {
-                NetworkAliasRegistry.installRemoteAliases(aliases)
+                await Task.detached(priority: .utility) {
+                    NetworkAliasRegistry.installRemoteAliases(aliases)
+                }.value
                 hasLoadedRemoteAliases = true
             }
         }
@@ -328,6 +459,101 @@ final class SportsGridStore {
 
     func matchedChannelSchedule(for channel: LiveChannelSnapshot) -> ChannelScheduleMatch? {
         ChannelScheduleMatcher.match(channel: channel, against: heyWhatsOnChannelSchedules)
+    }
+
+    func displaySnapshot(
+        at now: Date,
+        filter: HomeFeedFilter,
+        watchableOnly: Bool,
+        searchText: String,
+        upcomingExpandedOverride: Bool?
+    ) -> GridDisplaySnapshot {
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let soonCutoff = now.addingTimeInterval(3 * 3600)
+
+        var editorsPicksCount = 0
+        var allEventsCount = 0
+        var allLiveCount = 0
+        var sportCountMap: [String: Int] = [:]
+        var liveEvents: [SportsEvent] = []
+        var soonEvents: [SportsEvent] = []
+        var laterIndices: [Int] = []
+
+        for index in events.indices {
+            let event = events[index]
+            guard event.endAt > now else { continue }
+            if watchableOnly && matchedChannels(for: event.id).isEmpty {
+                continue
+            }
+
+            let isLive = event.startAt <= now
+            let isSoon = !isLive && event.startAt <= soonCutoff
+
+            allEventsCount += 1
+            if isLive {
+                allLiveCount += 1
+            }
+            if event.isEditorsPick {
+                editorsPicksCount += 1
+            }
+            let sportLabel = event.sportCategoryLabel
+            if sportLabel != "PPV" {
+                sportCountMap[sportLabel, default: 0] += 1
+            }
+
+            switch filter {
+            case .editorsPicks:
+                if trimmedQuery.isEmpty && !event.isEditorsPick {
+                    continue
+                }
+            case .all:
+                break
+            case .sport(let sportFilter):
+                guard sportLabel == sportFilter else { continue }
+            }
+
+            if !trimmedQuery.isEmpty {
+                let titleHit = event.title.localizedStandardContains(trimmedQuery)
+                let compHit = event.competition?.localizedStandardContains(trimmedQuery) ?? false
+                let sportHit = event.sportType?.localizedStandardContains(trimmedQuery) ?? false
+                let broadcastHit = event.broadcasts.contains { $0.channelName.localizedStandardContains(trimmedQuery) }
+                guard titleHit || compHit || sportHit || broadcastHit else { continue }
+            }
+
+            if isLive {
+                liveEvents.append(event)
+            } else if isSoon {
+                soonEvents.append(event)
+            } else {
+                laterIndices.append(index)
+            }
+        }
+
+        let sportCounts = sportCountMap
+            .map { (sport: $0.key, count: $0.value) }
+            .sorted { lhs, rhs in
+                if lhs.count != rhs.count {
+                    return lhs.count > rhs.count
+                }
+                return lhs.sport < rhs.sport
+            }
+
+        let isSearchActive = !trimmedQuery.isEmpty
+        let defaultCollapsed = SportsGridView.defaultUpcomingCollapsed(liveEventCount: liveEvents.count)
+        let isUpcomingCollapsed = !isSearchActive && (upcomingExpandedOverride.map { !$0 } ?? defaultCollapsed)
+        let laterEvents = isUpcomingCollapsed ? [] : laterIndices.map { events[$0] }
+
+        return GridDisplaySnapshot(
+            editorsPicksCount: editorsPicksCount,
+            allEventsCount: allEventsCount,
+            allLiveCount: allLiveCount,
+            sportCounts: sportCounts,
+            liveEvents: liveEvents,
+            soonEvents: soonEvents,
+            laterEvents: laterEvents,
+            laterEventsCount: laterIndices.count,
+            isUpcomingCollapsed: isUpcomingCollapsed
+        )
     }
 
     func editorsPicksCount(at now: Date, watchableOnly: Bool) -> Int {
@@ -385,6 +611,31 @@ final class SportsGridStore {
             .filter { !$0.isLive(at: now) && !$0.isStartingSoon(at: now, withinHours: 3) && $0.isUpcoming(at: now) }
     }
 
+    func laterEventsCount(
+        at now: Date,
+        filter: HomeFeedFilter,
+        watchableOnly: Bool,
+        searchText: String
+    ) -> Int {
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var count = 0
+        for event in events {
+            guard matchesVisibleEvent(
+                event,
+                at: now,
+                filter: filter,
+                watchableOnly: watchableOnly,
+                trimmedQuery: trimmedQuery
+            ) else {
+                continue
+            }
+            if !event.isLive(at: now) && !event.isStartingSoon(at: now, withinHours: 3) && event.isUpcoming(at: now) {
+                count += 1
+            }
+        }
+        return count
+    }
+
     func otherLiveEvents(excluding eventID: String, at now: Date) -> [SportsEvent] {
         events.filter { $0.id != eventID && $0.isLive(at: now) }
     }
@@ -398,34 +649,50 @@ final class SportsGridStore {
         let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return events.filter { event in
-            guard event.endAt > now else { return false }
+            matchesVisibleEvent(
+                event,
+                at: now,
+                filter: filter,
+                watchableOnly: watchableOnly,
+                trimmedQuery: trimmedQuery
+            )
+        }
+    }
 
-            switch filter {
-            case .editorsPicks:
-                if trimmedQuery.isEmpty && !event.isEditorsPick {
-                    return false
-                }
-            case .all:
-                break
-            case .sport(let sportFilter):
-                guard event.sportCategoryLabel == sportFilter else { return false }
-            }
+    private func matchesVisibleEvent(
+        _ event: SportsEvent,
+        at now: Date,
+        filter: HomeFeedFilter,
+        watchableOnly: Bool,
+        trimmedQuery: String
+    ) -> Bool {
+        guard event.endAt > now else { return false }
 
-            if watchableOnly && matchedChannels(for: event.id).isEmpty {
+        switch filter {
+        case .editorsPicks:
+            if trimmedQuery.isEmpty && !event.isEditorsPick {
                 return false
             }
-
-            if !trimmedQuery.isEmpty {
-                let titleHit = event.title.localizedStandardContains(trimmedQuery)
-                let compHit = event.competition?.localizedStandardContains(trimmedQuery) ?? false
-                let sportHit = event.sportType?.localizedStandardContains(trimmedQuery) ?? false
-                let broadcastHit = event.broadcasts.contains { $0.channelName.localizedStandardContains(trimmedQuery) }
-                guard titleHit || compHit || sportHit || broadcastHit else {
-                    return false
-                }
-            }
-
-            return true
+        case .all:
+            break
+        case .sport(let sportFilter):
+            guard event.sportCategoryLabel == sportFilter else { return false }
         }
+
+        if watchableOnly && matchedChannels(for: event.id).isEmpty {
+            return false
+        }
+
+        if !trimmedQuery.isEmpty {
+            let titleHit = event.title.localizedStandardContains(trimmedQuery)
+            let compHit = event.competition?.localizedStandardContains(trimmedQuery) ?? false
+            let sportHit = event.sportType?.localizedStandardContains(trimmedQuery) ?? false
+            let broadcastHit = event.broadcasts.contains { $0.channelName.localizedStandardContains(trimmedQuery) }
+            guard titleHit || compHit || sportHit || broadcastHit else {
+                return false
+            }
+        }
+
+        return true
     }
 }

@@ -319,6 +319,123 @@ struct ChannelZapperTests {
         #expect(StreamFailureClassifier.parseFirstHLSMediaURI(from: "<html>403 Forbidden</html>", baseURL: baseURL) == nil)
     }
 
+    @Test("Triggers stall timeout on mid-stream buffering and tears down active engine before failure diagnosis probe")
+    func midStreamBufferingTimesOutAndTearsDownBeforeProbe() async {
+        @MainActor final class ProbeState {
+            var eventsSeenDuringProbe: [String] = []
+            var stoppedBeforeProbe = false
+        }
+
+        let probeState = ProbeState()
+        let mock = MockPlaybackEngine(engineType: .vlc)
+        let store = PlayerStore(
+            initialEngineType: .vlc,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            connectTimeout: .seconds(5),
+            stallTimeout: .milliseconds(45),
+            failureClassifier: { _, message, _, _ in
+                await MainActor.run {
+                    probeState.eventsSeenDuringProbe = mock.events
+                }
+                return StreamFailureDiagnosis(kind: .general, message: message, isRecoverable: true)
+            },
+            engineFactory: { _ in mock }
+        )
+
+        let server = makeServer()
+        let ch1 = makeMatchedChannel(serverID: server.id, streamID: 701, name: "Sky Sports 1")
+        store.zap(to: ch1, server: server, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing }
+
+        // Mid-stream buffering longer than stallTimeout tears down and invokes classifier with engine stopped.
+        store.engineDidUpdateState(.buffering)
+        #expect(store.playbackState == .buffering)
+
+        await waitUntil {
+            store.playbackState == .failed("Stream stalled.", kind: .general)
+        }
+        #expect(probeState.eventsSeenDuringProbe.last == "stop")
+        #expect(mock.events.last == "stop")
+
+        // Recoverable engineDidFail also stops engine before probing failureClassifier.
+        let mock2 = MockPlaybackEngine(engineType: .vlc)
+        let store2 = PlayerStore(
+            initialEngineType: .vlc,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [],
+            failureClassifier: { _, message, _, _ in
+                await MainActor.run {
+                    probeState.stoppedBeforeProbe = mock2.events.last == "stop"
+                }
+                return StreamFailureDiagnosis(kind: .general, message: message, isRecoverable: true)
+            },
+            engineFactory: { _ in mock2 }
+        )
+        store2.zap(to: ch1, server: server, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store2.playbackState == .playing }
+
+        store2.engineDidFail(message: "Mid-stream drop", recoverable: true)
+        await waitUntil {
+            if case .failed = store2.playbackState {
+                return true
+            }
+            return false
+        }
+        #expect(probeState.stoppedBeforeProbe)
+    }
+
+    @Test("Tears down previous playing channel when zapping to invalid URL and preserves deinterlace toggle across reconnect")
+    func invalidURLStopsPriorPlaybackAndDeinterlacePersistsAcrossReconnect() async {
+        let mock = MockPlaybackEngine(engineType: .vlc)
+        let store = PlayerStore(
+            initialEngineType: .vlc,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [.zero],
+            failureClassifier: { _, message, _, _ in
+                StreamFailureDiagnosis(kind: .general, message: message, isRecoverable: true)
+            },
+            engineFactory: { _ in mock }
+        )
+
+        let server = makeServer()
+        let ch1 = makeMatchedChannel(serverID: server.id, streamID: 801, name: "TNT Sports 1")
+        store.zap(to: ch1, server: server, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { store.playbackState == .playing }
+
+        store.toggleDeinterlace()
+        #expect(!store.isDeinterlaceEnabled)
+
+        mock.failRemainingCount = 1
+        store.engineDidFail(message: "Transient drop", recoverable: true)
+        await waitUntil { mock.loadedRequests.count == 2 && store.playbackState == .playing }
+        #expect(mock.loadedRequests.last?.autoDeinterlace == false)
+
+        // Zapping to a channel with an unresolvable stream URL stops the prior active stream cleanly.
+        let badM3U = ServerSummary(
+            id: UUID(),
+            name: "Bad M3U",
+            colorToken: .blue,
+            preferredFormat: .auto,
+            baseURL: "https://example.com/playlist.m3u",
+            username: "",
+            password: "",
+            userAgent: "",
+            sourceKind: .m3u
+        )
+        let badChannel = makeMatchedChannel(serverID: badM3U.id, streamID: 802, name: "Broken Entry")
+        let stopsBefore = mock.events.filter { $0 == "stop" }.count
+
+        store.zap(to: badChannel, server: badM3U, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { mock.events.filter { $0 == "stop" }.count > stopsBefore }
+
+        if case .failed = store.playbackState {
+            #expect(mock.events.last == "stop")
+        } else {
+            Issue.record("Expected failed state on invalid URL zap")
+        }
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(2),
         condition: @MainActor () -> Bool
