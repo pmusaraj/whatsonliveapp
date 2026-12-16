@@ -39,16 +39,6 @@ struct SportsEvent: Identifiable, Hashable, Sendable {
         self.isEditorsPick = isEditorsPick
     }
 
-    var sportCategoryLabel: String {
-        if let sportType, !sportType.isEmpty {
-            return sportType
-        }
-        if let competition, !competition.isEmpty {
-            return competition
-        }
-        return "Sports"
-    }
-
     var competitionLabel: String {
         if let competition, !competition.isEmpty {
             return competition

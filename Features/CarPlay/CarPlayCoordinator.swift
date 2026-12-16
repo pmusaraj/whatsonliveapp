@@ -10,6 +10,7 @@ final class CarPlayCoordinator {
 
     private var liveListTemplate: CPListTemplate?
     private var upcomingListTemplate: CPListTemplate?
+    private var sportsRadioTemplate: CPListTemplate?
     private var stationsListTemplate: CPListTemplate?
     private var refreshTask: Task<Void, Never>?
 
@@ -39,9 +40,14 @@ final class CarPlayCoordinator {
         upcomingTemplate.tabTitle = "Upcoming"
         upcomingTemplate.tabImage = UIImage(systemName: "clock")
 
+        let radioTemplate = CPListTemplate(title: SportsRadio.title, sections: [])
+        radioTemplate.tabTitle = SportsRadio.title
+        radioTemplate.tabImage = UIImage(systemName: "radio")
+        sportsRadioTemplate = radioTemplate
+
         let stationsTemplate = CPListTemplate(title: "Stations", sections: [])
         stationsTemplate.tabTitle = "Stations"
-        stationsTemplate.tabImage = UIImage(systemName: "radio")
+        stationsTemplate.tabImage = UIImage(systemName: "list.bullet")
 
         self.liveListTemplate = liveTemplate
         self.upcomingListTemplate = upcomingTemplate
@@ -53,7 +59,7 @@ final class CarPlayCoordinator {
 
         reloadTemplates()
 
-        let tabs = Array([liveTemplate, upcomingTemplate, stationsTemplate].prefix(CPTabBarTemplate.maximumTabCount))
+        let tabs = Array([liveTemplate, radioTemplate, upcomingTemplate, stationsTemplate].prefix(CPTabBarTemplate.maximumTabCount))
         let tabBarTemplate = CPTabBarTemplate(templates: tabs)
         interfaceController.setRootTemplate(tabBarTemplate, animated: true, completion: nil)
 
@@ -72,6 +78,7 @@ final class CarPlayCoordinator {
         dependencies.radioPlaybackController.onStateChanged = nil
         liveListTemplate = nil
         upcomingListTemplate = nil
+        sportsRadioTemplate = nil
         stationsListTemplate = nil
     }
 
@@ -185,6 +192,25 @@ final class CarPlayCoordinator {
                 upcomingListTemplate.emptyViewSubtitleVariants = ["Add a radio or public TV playlist in What's On Live on iPhone."]
             }
             upcomingListTemplate.updateSections(Self.cappedSections(upcomingSections, maxItems: maxItems))
+        }
+
+        if let sportsRadioTemplate {
+            let queue = Array(SportsRadio.stations.prefix(maxItems))
+            let items = queue.map { match in
+                let item = CPListItem(
+                    text: match.station.name,
+                    detailText: "\(match.station.language.displayName) · \(match.station.country)"
+                )
+                item.isPlaying = isMatchedChannelActive(match)
+                item.handler = { [weak self] _, completion in
+                    self?.startPlayback(
+                        station: match, contextTitle: SportsRadio.title, competition: nil, queue: queue
+                    )
+                    completion()
+                }
+                return item
+            }
+            sportsRadioTemplate.updateSections([CPListSection(items: items)])
         }
 
         if let stationsListTemplate {

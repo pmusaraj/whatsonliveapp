@@ -43,7 +43,7 @@ struct RootView: View {
             && !playerStore.isTransitioningFullscreen
     }
 
-    private var showsCarPlayRadio: Bool {
+    private var showsStreamingRadio: Bool {
         #if os(iOS)
         !showsDetachedPlayerRadio
             && radioPlaybackController.activeStation != nil
@@ -54,7 +54,7 @@ struct RootView: View {
     }
 
     private var showsPersistentRadioBar: Bool {
-        showsDetachedPlayerRadio || showsCarPlayRadio
+        showsDetachedPlayerRadio || showsStreamingRadio
     }
 
     private var supportsMuteButtonOnRadioBar: Bool {
@@ -433,12 +433,10 @@ struct RootView: View {
                 onRetry: retryDetachedRadio,
                 onStop: { playerStore.stop() }
             )
-        } else if showsCarPlayRadio, let station = radioPlaybackController.activeStation {
+        } else if showsStreamingRadio, let station = radioPlaybackController.activeStation {
             let context = radioPlaybackController.activeContextTitle?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let subtitle = (context?.isEmpty == false)
-                ? "CarPlay · \(context!)"
-                : "CarPlay · \(station.station.showName)"
+            let subtitle = context.flatMap { $0.isEmpty ? nil : $0 } ?? station.station.showName
             PersistentRadioPlayerBar(
                 title: station.station.name,
                 subtitle: subtitle,
