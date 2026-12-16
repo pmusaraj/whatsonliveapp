@@ -119,7 +119,8 @@ final class SportsGridStore {
         let editorsPicksCount: Int
         let allEventsCount: Int
         let allLiveCount: Int
-        let sportCounts: [(sport: String, count: Int)]
+        let sports: HomeSports
+        var sportCounts: [HomeSports.Count] { sports.tabs + sports.more }
         let liveEvents: [SportsEvent]
         let soonEvents: [SportsEvent]
         let laterEvents: [SportsEvent]
@@ -420,10 +421,12 @@ final class SportsGridStore {
         switch filter {
         case .editorsPicks:
             event.isEditorsPick
+        case .sportsRadio:
+            false
         case .all:
             true
         case .sport(let sportFilter):
-            event.sportCategoryLabel == sportFilter
+            event.sportType == sportFilter
         }
     }
 
@@ -474,7 +477,7 @@ final class SportsGridStore {
         var editorsPicksCount = 0
         var allEventsCount = 0
         var allLiveCount = 0
-        var sportCountMap: [String: Int] = [:]
+        var sports = HomeSports()
         var liveEvents: [SportsEvent] = []
         var soonEvents: [SportsEvent] = []
         var laterIndices: [Int] = []
@@ -496,20 +499,19 @@ final class SportsGridStore {
             if event.isEditorsPick {
                 editorsPicksCount += 1
             }
-            let sportLabel = event.sportCategoryLabel
-            if sportLabel != "PPV" {
-                sportCountMap[sportLabel, default: 0] += 1
-            }
+            sports.include(event)
 
             switch filter {
             case .editorsPicks:
                 if trimmedQuery.isEmpty && !event.isEditorsPick {
                     continue
                 }
+            case .sportsRadio:
+                continue
             case .all:
                 break
             case .sport(let sportFilter):
-                guard sportLabel == sportFilter else { continue }
+                guard event.sportType == sportFilter else { continue }
             }
 
             if !trimmedQuery.isEmpty {
@@ -529,15 +531,6 @@ final class SportsGridStore {
             }
         }
 
-        let sportCounts = sportCountMap
-            .map { (sport: $0.key, count: $0.value) }
-            .sorted { lhs, rhs in
-                if lhs.count != rhs.count {
-                    return lhs.count > rhs.count
-                }
-                return lhs.sport < rhs.sport
-            }
-
         let isSearchActive = !trimmedQuery.isEmpty
         let defaultCollapsed = SportsGridView.defaultUpcomingCollapsed(liveEventCount: liveEvents.count)
         let isUpcomingCollapsed = !isSearchActive && (upcomingExpandedOverride.map { !$0 } ?? defaultCollapsed)
@@ -547,7 +540,7 @@ final class SportsGridStore {
             editorsPicksCount: editorsPicksCount,
             allEventsCount: allEventsCount,
             allLiveCount: allLiveCount,
-            sportCounts: sportCounts,
+            sports: sports,
             liveEvents: liveEvents,
             soonEvents: soonEvents,
             laterEvents: laterEvents,
@@ -566,19 +559,9 @@ final class SportsGridStore {
 
     func sportFilterCounts(at now: Date, watchableOnly: Bool) -> [(sport: String, count: Int)] {
         let activeEvents = visibleEvents(at: now, filter: .all, watchableOnly: watchableOnly, searchText: "")
-        var counts: [String: Int] = [:]
-        for event in activeEvents {
-            guard event.sportCategoryLabel != "PPV" else { continue }
-            counts[event.sportCategoryLabel, default: 0] += 1
-        }
-        return counts
-            .map { (sport: $0.key, count: $0.value) }
-            .sorted { lhs, rhs in
-                if lhs.count != rhs.count {
-                    return lhs.count > rhs.count
-                }
-                return lhs.sport < rhs.sport
-            }
+        var sports = HomeSports()
+        for event in activeEvents { sports.include(event) }
+        return sports.tabs + sports.more
     }
 
     func liveNowEvents(
@@ -673,10 +656,12 @@ final class SportsGridStore {
             if trimmedQuery.isEmpty && !event.isEditorsPick {
                 return false
             }
+        case .sportsRadio:
+            return false
         case .all:
             break
         case .sport(let sportFilter):
-            guard event.sportCategoryLabel == sportFilter else { return false }
+            guard event.sportType == sportFilter else { return false }
         }
 
         if watchableOnly && matchedChannels(for: event.id).isEmpty {

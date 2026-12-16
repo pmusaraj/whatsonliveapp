@@ -275,7 +275,7 @@ struct SettingsView: View {
                     } header: {
                         Text("About")
                     } footer: {
-                        Text("What's On Live is a live sports schedule guide and media player. It does not provide, host, or include any TV channels, playlists, or media streams. You must connect your own authorized Xtream server or M3U playlist.")
+                        Text("What's On Live is a live sports schedule guide and media player. Sports Radio plays public streams directly from broadcasters. To watch TV, connect your own authorized Xtream server or M3U playlist.")
                     }
                 }
                 .platformGroupedListStyle()
