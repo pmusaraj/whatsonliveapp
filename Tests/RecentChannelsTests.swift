@@ -3,7 +3,37 @@ import SwiftData
 import Testing
 @testable import WhatsOnLive
 
-@Suite("RecentChannels")
+private final class RecentSyncMockURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite("RecentChannels", .serialized)
 @MainActor
 struct RecentChannelsTests {
     private func makeInMemoryContainer() throws -> ModelContainer {
@@ -360,5 +390,203 @@ struct RecentChannelsTests {
         #expect(ChannelGuideMode.favorites.restoreDestination(channelID: "srv:42") == .favorites(channelID: "srv:42"))
         #expect(ChannelGuideMode.favorites.restoredChannelID(from: .favorites(channelID: "srv:42")) == "srv:42")
         #expect(ChannelGuideMode.favorites.restoredChannelID(from: .recent(channelID: "srv:42")) == nil)
+    }
+
+    @Test("setCategoryEnabled and toggleCategory persist, bump matchingRevision, fire onCategoriesChanged, and no-op when unchanged")
+    func categoryToggleMutationsAndCallbacks() throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let serverStore = ServerStore()
+        let server = seedServer(in: context)
+        let category = LiveCategory(
+            serverID: server.id,
+            categoryID: "cat-1",
+            name: "UK Sports",
+            isSportsDetected: true,
+            isEnabled: true
+        )
+        context.insert(category)
+        try context.save()
+
+        var callbackServerIDs: [UUID] = []
+        serverStore.onCategoriesChanged = { serverID in
+            callbackServerIDs.append(serverID)
+        }
+
+        let initialRevision = serverStore.matchingRevision
+
+        // Setting the same value is a no-op.
+        serverStore.setCategoryEnabled(category, isEnabled: true, modelContext: context)
+        #expect(category.isEnabled == true)
+        #expect(serverStore.matchingRevision == initialRevision)
+        #expect(callbackServerIDs.isEmpty)
+
+        // Changing to false persists, bumps matchingRevision, and notifies CloudSync hook.
+        serverStore.setCategoryEnabled(category, isEnabled: false, modelContext: context)
+        #expect(category.isEnabled == false)
+        #expect(serverStore.matchingRevision == initialRevision + 1)
+        #expect(callbackServerIDs == [server.id])
+
+        // Re-fetching confirms persistence in SwiftData.
+        let persisted = try context.fetch(FetchDescriptor<LiveCategory>()).first
+        #expect(persisted?.isEnabled == false)
+
+        // toggleCategory delegates cleanly and fires callback.
+        serverStore.toggleCategory(category, modelContext: context)
+        #expect(category.isEnabled == true)
+        #expect(serverStore.matchingRevision == initialRevision + 2)
+        #expect(callbackServerIDs == [server.id, server.id])
+    }
+
+    @Test("recordChannelWatched and removeFromRecent fire CloudSync callbacks")
+    func recentMutationCallbacksFire() throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let serverStore = ServerStore()
+        let server = seedServer(in: context)
+        let ch1 = seedChannel(in: context, serverID: server.id, streamID: 101, name: "Sky Sports")
+        try context.save()
+
+        var watchedEvents: [(UUID, Int, Date)] = []
+        var removedEvents: [(UUID, Int, Date)] = []
+        serverStore.onChannelWatched = { serverID, streamID, watchedAt in
+            watchedEvents.append((serverID, streamID, watchedAt))
+        }
+        serverStore.onRecentChannelRemoved = { serverID, streamID, removedAt in
+            removedEvents.append((serverID, streamID, removedAt))
+        }
+
+        let watchedAt = Date(timeIntervalSince1970: 1_760_000_100)
+        let removedAt = Date(timeIntervalSince1970: 1_760_000_200)
+
+        serverStore.recordChannelWatched(channelID: ch1.id, at: watchedAt, modelContext: context)
+        #expect(watchedEvents.count == 1)
+        #expect(watchedEvents[0].0 == server.id)
+        #expect(watchedEvents[0].1 == 101)
+        #expect(watchedEvents[0].2 == watchedAt)
+
+        serverStore.removeFromRecent(channelID: ch1.id, at: removedAt, modelContext: context)
+        #expect(removedEvents.count == 1)
+        #expect(removedEvents[0].0 == server.id)
+        #expect(removedEvents[0].1 == 101)
+        #expect(removedEvents[0].2 == removedAt)
+
+        // Removing an already non-recent channel does not fire callback.
+        serverStore.removeFromRecent(channelID: ch1.id, at: removedAt.addingTimeInterval(10), modelContext: context)
+        #expect(removedEvents.count == 1)
+    }
+
+    @Test("applySyncedRecentChannels updates timestamps, ignores sub-millisecond drift, and skips local callbacks")
+    func applySyncedRecentChannelsBehavior() throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let serverStore = ServerStore()
+        let server = seedServer(in: context)
+        let ch1 = seedChannel(in: context, serverID: server.id, streamID: 1, name: "Channel 1")
+        let ch2 = seedChannel(in: context, serverID: server.id, streamID: 2, name: "Channel 2")
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        ch1.lastWatchedAt = base
+        try context.save()
+
+        var callbackFired = false
+        serverStore.onChannelWatched = { _, _, _ in callbackFired = true }
+        serverStore.onRecentChannelRemoved = { _, _, _ in callbackFired = true }
+
+        // Sub-millisecond drift only -> no change, recentRevision stays 0.
+        serverStore.applySyncedRecentChannels(
+            [1: base.addingTimeInterval(0.0005)],
+            for: server.id,
+            modelContext: context
+        )
+        #expect(serverStore.recentRevision == 0)
+        #expect(ch1.lastWatchedAt == base)
+        #expect(!callbackFired)
+
+        // Real change: clears ch1 and sets ch2.
+        let newer = base.addingTimeInterval(120)
+        serverStore.applySyncedRecentChannels(
+            [2: newer],
+            for: server.id,
+            modelContext: context
+        )
+        #expect(serverStore.recentRevision == 1)
+        #expect(ch1.lastWatchedAt == nil)
+        #expect(ch2.lastWatchedAt == newer)
+        #expect(!callbackFired)
+    }
+
+    @Test("pendingSyncedRecentChannelsByServerID applies during initial syncServer and bumps recentRevision")
+    func pendingSyncedRecentChannelsApplyDuringSyncServer() async throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RecentSyncMockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let serverStore = ServerStore(
+            xtreamClient: XtreamClient(session: session),
+            m3uClient: M3UClient(session: session),
+            xmltvParser: XMLTVParser()
+        )
+
+        let server = seedServer(in: context)
+        try context.save()
+
+        let syncedWatchedAt = Date(timeIntervalSince1970: 1_760_005_000)
+        serverStore.pendingSyncedRecentChannelsByServerID[server.id] = [1001: syncedWatchedAt]
+
+        RecentSyncMockURLProtocol.handler = { request in
+            let url = try #require(request.url)
+            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let action = query.first(where: { $0.name == "action" })?.value
+
+            let json: String
+            switch action {
+            case "get_live_categories":
+                json = """
+                [
+                  { "category_id": "42", "category_name": "UK Sports" }
+                ]
+                """
+            case "get_live_streams":
+                json = """
+                [
+                  { "stream_id": 1001, "name": "Sky Sports PL", "epg_channel_id": "SkySportsPL.uk", "category_id": "42" },
+                  { "stream_id": 1002, "name": "TNT Sports 1", "epg_channel_id": "TNTSports1.uk", "category_id": "42" }
+                ]
+                """
+            default:
+                json = """
+                {
+                  "user_info": {
+                    "username": "u1",
+                    "status": "Active",
+                    "auth": 1,
+                    "active_cons": 0,
+                    "max_connections": 2,
+                    "allowed_output_formats": ["ts", "m3u8"]
+                  },
+                  "server_info": {
+                    "timezone": "UTC"
+                  }
+                }
+                """
+            }
+            return (response, Data(json.utf8))
+        }
+        defer { RecentSyncMockURLProtocol.handler = nil }
+
+        let revisionBefore = serverStore.recentRevision
+        try await serverStore.syncServer(server, modelContext: context)
+
+        #expect(serverStore.pendingSyncedRecentChannelsByServerID[server.id] == nil)
+        #expect(serverStore.recentRevision == revisionBefore + 1)
+
+        let channels = try context.fetch(FetchDescriptor<LiveChannel>())
+        let channel1001 = try #require(channels.first(where: { $0.streamID == 1001 }))
+        let channel1002 = try #require(channels.first(where: { $0.streamID == 1002 }))
+        #expect(channel1001.lastWatchedAt == syncedWatchedAt)
+        #expect(channel1002.lastWatchedAt == nil)
     }
 }

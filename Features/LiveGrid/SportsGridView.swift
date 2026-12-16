@@ -22,6 +22,7 @@ struct SportsGridView: View {
         #if os(tvOS)
         NavigationStack {
             gridContent
+                .tvPinTopTabBar()
                 .toolbar(.hidden, for: .navigationBar)
                 .navigationDestination(for: SportsEvent.self) { event in
                     WatchEventView(initialEvent: event)
@@ -62,7 +63,27 @@ struct SportsGridView: View {
                 let needsUpcomingResolved = !isUpcomingCollapsed || appStore.watchableOnly
 
                 VStack(spacing: 0) {
-                    #if !os(tvOS)
+                    #if os(tvOS)
+                    HStack(spacing: 12) {
+                        if allEventsCount > 0 {
+                            SportFilterBar(
+                                editorsPicksCount: editorsPicksCount,
+                                sports: snapshot.sports,
+                                selectedFilter: $bindableAppStore.selectedHomeFilter,
+                                horizontalPadding: 0
+                            )
+                        } else {
+                            Spacer(minLength: 0)
+                        }
+
+                        tvUtilityControls
+                    }
+                    .padding(.horizontal, Theme.screenPadding)
+                    .padding(.top, 4)
+                    .padding(.bottom, 6)
+                    .background(Theme.canvasBackground)
+                    .focusSection()
+                    #else
                     EditorialScreenHeader(title: .masthead(hasLiveEvents: allLiveCount > 0)) {
                         if appStore.watchableOnly && appStore.selectedHomeFilter != .sportsRadio {
                             HStack(spacing: 4) {
@@ -90,24 +111,6 @@ struct SportsGridView: View {
                     } else {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
-                                #if os(tvOS)
-                                HStack(spacing: 12) {
-                                    if allEventsCount > 0 {
-                                        SportFilterBar(
-                                            editorsPicksCount: editorsPicksCount,
-                                            sports: snapshot.sports,
-                                            selectedFilter: $bindableAppStore.selectedHomeFilter,
-                                            horizontalPadding: 0
-                                        )
-                                    } else {
-                                        Spacer(minLength: 0)
-                                    }
-
-                                    tvUtilityControls
-                                }
-                                .padding(.horizontal, Theme.screenPadding)
-                                .focusSection()
-                                #endif
 
                                 if servers.isEmpty {
                                     ConnectServerBannerView {
@@ -236,13 +239,16 @@ struct SportsGridView: View {
                                 }
                             }
                             #if os(tvOS)
-                            .padding(.top, 4)
+                            .padding(.top, 16)
                             .padding(.bottom, 24)
                             #else
                             .padding(.top, 10)
                             .padding(.bottom, 16)
                             #endif
                         }
+                        #if os(tvOS)
+                        .clipped()
+                        #endif
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .platformVisibleScrollBackground()
                         .platformTabBarBottomClearance()

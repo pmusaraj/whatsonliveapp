@@ -79,6 +79,23 @@ struct SyncedFavoritesPayload: Codable, Equatable, Sendable {
     let updatedAt: Date
 }
 
+struct SyncedRecentChannelItem: Codable, Equatable, Sendable {
+    let streamID: Int
+    let lastWatchedAt: Date
+}
+
+struct SyncedRemovedRecentItem: Codable, Equatable, Sendable {
+    let streamID: Int
+    let removedAt: Date
+}
+
+struct SyncedRecentChannelsPayload: Codable, Equatable, Sendable {
+    let serverID: UUID
+    let entries: [SyncedRecentChannelItem]
+    let removals: [SyncedRemovedRecentItem]
+    let updatedAt: Date
+}
+
 struct SyncedChannelOverridePayload: Codable, Equatable, Sendable, Identifiable {
     let id: String
     let serverID: UUID
@@ -101,6 +118,7 @@ struct CloudSyncSnapshot: Equatable, Sendable {
     var servers: [SyncedServerPayload] = []
     var categoriesByServerID: [UUID: SyncedCategoriesPayload] = [:]
     var favoritesByServerID: [UUID: SyncedFavoritesPayload] = [:]
+    var recentChannelsByServerID: [UUID: SyncedRecentChannelsPayload] = [:]
     var overridesByID: [String: SyncedChannelOverridePayload] = [:]
     var preferences: SyncedPreferencesPayload?
 }

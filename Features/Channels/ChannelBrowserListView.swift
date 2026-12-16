@@ -26,8 +26,9 @@ struct ChannelBrowserListView: View {
                 }
             }
             .padding(.horizontal, Theme.screenPadding)
-            .padding(.vertical, 12)
+            .padding(.vertical, 14)
         }
+        .clipped()
         #else
         List(items) { item in
             let isPlaying = playingChannelID == item.id

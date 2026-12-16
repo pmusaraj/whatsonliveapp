@@ -150,7 +150,7 @@ struct SettingsView: View {
                     } header: {
                         Text("iCloud Sync")
                     } footer: {
-                        Text("Syncs your servers (with encrypted credentials), enabled categories, favorites, and preferences across iPhone, iPad, and Apple TV.")
+                        Text("Syncs your servers (with encrypted credentials), enabled categories, favorites, recently watched channels, and preferences across iPhone, iPad, and Apple TV.")
                     }
 
                     Section("Regions & Grid") {

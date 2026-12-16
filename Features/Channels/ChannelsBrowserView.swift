@@ -78,6 +78,7 @@ struct ChannelsBrowserView: View {
         #if os(tvOS)
         NavigationStack {
             browserContent
+                .tvPinTopTabBar()
                 .toolbar(.hidden, for: .navigationBar)
         }
         #else

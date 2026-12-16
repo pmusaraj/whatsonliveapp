@@ -57,6 +57,8 @@ struct TVSettingsView: View {
             .frame(maxWidth: .infinity)
         }
         .scrollIndicators(.hidden)
+        .clipped()
+        .tvPinTopTabBar()
         .background(Theme.canvasBackground)
     }
 

@@ -35,6 +35,7 @@ struct FavoritesGuideView: View {
     #endif
     @State private var inspectedChannel: LiveChannel?
     @State private var selectedProgram: GuideProgram?
+    @State private var horizontalScrollOffset: Double = 0
 
     private var usesRegularWidthMetrics: Bool {
         #if os(tvOS)
@@ -72,6 +73,7 @@ struct FavoritesGuideView: View {
         #if os(tvOS)
         NavigationStack {
             guideRootContent
+                .tvPinTopTabBar()
                 .toolbar(.hidden, for: .navigationBar)
                 .fullScreenCover(item: $tvSession) { session in
                     TVDirectChannelPlayerView(
@@ -156,19 +158,59 @@ struct FavoritesGuideView: View {
                         }
                         #endif
 
+                        HStack(spacing: 0) {
+                            cornerHeader(metrics: metrics)
+
+                            GuideTimeRulerHeader(metrics: metrics, now: now)
+                                .offset(x: -horizontalScrollOffset)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                                .clipped()
+                        }
+                        .frame(height: metrics.headerHeight)
+
                         ScrollView(.vertical) {
                             HStack(alignment: .top, spacing: 0) {
-                                LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                                    Section {
+                                LazyVStack(spacing: 0) {
+                                    ForEach(viewModel.rows) { row in
+                                        FavoriteGuideChannelCell(
+                                            row: row,
+                                            metrics: metrics,
+                                            isPlaying: activePlayingChannelID == row.id,
+                                            onPlay: {
+                                                playChannel(id: row.id)
+                                            },
+                                            onInspect: {
+                                                inspectedChannel = fetchChannel(id: row.id)
+                                            },
+                                            onToggleFavorite: {
+                                                toggleFavorite(channelID: row.id)
+                                            },
+                                            onRemoveFromRecent: mode == .recent ? {
+                                                removeFromRecent(channelID: row.id)
+                                            } : nil
+                                        )
+                                    }
+                                }
+                                .frame(width: metrics.channelColumnWidth)
+
+                                ScrollView(.horizontal) {
+                                    LazyVStack(alignment: .leading, spacing: 0) {
                                         ForEach(viewModel.rows) { row in
-                                            FavoriteGuideChannelCell(
+                                            FavoriteGuideTimelineRow(
                                                 row: row,
                                                 metrics: metrics,
-                                                isPlaying: activePlayingChannelID == row.id,
-                                                onPlay: {
+                                                now: now,
+                                                onSelectProgram: { program in
+                                                    if program.isLive(at: now) {
+                                                        playChannel(id: row.id)
+                                                    } else {
+                                                        selectedProgram = program
+                                                    }
+                                                },
+                                                onPlayChannel: {
                                                     playChannel(id: row.id)
                                                 },
-                                                onInspect: {
+                                                onInspectChannel: {
                                                     inspectedChannel = fetchChannel(id: row.id)
                                                 },
                                                 onToggleFavorite: {
@@ -179,50 +221,22 @@ struct FavoritesGuideView: View {
                                                 } : nil
                                             )
                                         }
-                                    } header: {
-                                        cornerHeader(metrics: metrics)
-                                    }
-                                }
-                                .frame(width: metrics.channelColumnWidth)
-
-                                ScrollView(.horizontal) {
-                                    LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                                        Section {
-                                            ForEach(viewModel.rows) { row in
-                                                FavoriteGuideTimelineRow(
-                                                    row: row,
-                                                    metrics: metrics,
-                                                    now: now,
-                                                    onSelectProgram: { program in
-                                                        if program.isLive(at: now) {
-                                                            playChannel(id: row.id)
-                                                        } else {
-                                                            selectedProgram = program
-                                                        }
-                                                    },
-                                                    onPlayChannel: {
-                                                        playChannel(id: row.id)
-                                                    },
-                                                    onInspectChannel: {
-                                                        inspectedChannel = fetchChannel(id: row.id)
-                                                    },
-                                                    onToggleFavorite: {
-                                                        toggleFavorite(channelID: row.id)
-                                                    },
-                                                    onRemoveFromRecent: mode == .recent ? {
-                                                        removeFromRecent(channelID: row.id)
-                                                    } : nil
-                                                )
-                                            }
-                                        } header: {
-                                            GuideTimeRulerHeader(metrics: metrics, now: now)
-                                        }
                                     }
                                     .frame(width: metrics.totalWidth)
                                 }
                                 .scrollIndicators(.hidden)
                                 .contentMargins(.bottom, 0, for: .automatic)
+                                .onScrollGeometryChange(for: Double.self) { geometry in
+                                    max(0, geometry.contentOffset.x + geometry.contentInsets.leading)
+                                } action: { _, newOffset in
+                                    if abs(horizontalScrollOffset - newOffset) > 0.5 {
+                                        horizontalScrollOffset = newOffset
+                                    }
+                                }
                             }
+                            #if os(tvOS)
+                            .padding(.top, 4)
+                            #endif
                         }
                         .clipped()
                         .platformTabBarBottomClearance()
@@ -284,7 +298,7 @@ struct FavoritesGuideView: View {
     private func cornerHeader(metrics: GuideTimelineMetrics) -> some View {
         Color.clear
             .frame(width: metrics.channelColumnWidth, height: metrics.headerHeight)
-            .background(Theme.surfacePrimary)
+            .background(Theme.surfacePrimary, ignoresSafeAreaEdges: [])
             .overlay(alignment: .trailing) {
                 Rectangle()
                     .fill(Theme.borderHairline)

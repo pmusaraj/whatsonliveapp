@@ -23,6 +23,7 @@ final class ServerStore {
 
     @ObservationIgnored var pendingSyncedEnabledCategoryIDs: [UUID: Set<String>] = [:]
     @ObservationIgnored var pendingSyncedFavoriteStreamIDs: [UUID: Set<Int>] = [:]
+    @ObservationIgnored var pendingSyncedRecentChannelsByServerID: [UUID: [Int: Date]] = [:]
     @ObservationIgnored private var isAutoRefreshing = false
     @ObservationIgnored private var lastAutoCatalogFailureByServerID: [UUID: Date] = [:]
     @ObservationIgnored private var lastAutoEPGFailureByServerID: [UUID: Date] = [:]
@@ -31,6 +32,8 @@ final class ServerStore {
     @ObservationIgnored var onServerDeleted: ((XtreamServer) -> Void)?
     @ObservationIgnored var onCategoriesChanged: ((UUID) -> Void)?
     @ObservationIgnored var onFavoritesChanged: ((UUID) -> Void)?
+    @ObservationIgnored var onChannelWatched: ((UUID, Int, Date) -> Void)?
+    @ObservationIgnored var onRecentChannelRemoved: ((UUID, Int, Date) -> Void)?
 
     init(
         xtreamClient: XtreamClient = XtreamClient(),
@@ -528,6 +531,14 @@ final class ServerStore {
             }
         }
         let syncedFavorites = pendingSyncedFavoriteStreamIDs.removeValue(forKey: serverID) ?? []
+        let syncedRecentByStreamID = pendingSyncedRecentChannelsByServerID.removeValue(forKey: serverID) ?? [:]
+        for (streamID, watchedAt) in syncedRecentByStreamID {
+            if let current = lastWatchedAtByStreamID[streamID] {
+                lastWatchedAtByStreamID[streamID] = max(current, watchedAt)
+            } else {
+                lastWatchedAtByStreamID[streamID] = watchedAt
+            }
+        }
         let favoriteStreamIDs = Set(existingChannelsByStreamID.values.filter(\.isFavorite).map(\.streamID)).union(syncedFavorites)
         let resolvedEPGIDByStreamID: [Int: String] = Dictionary(
             existingChannelsByStreamID.values.compactMap { channel in
@@ -606,13 +617,21 @@ final class ServerStore {
         try modelContext.save()
         catalogRevision += 1
         matchingRevision += 1
+        if !syncedRecentByStreamID.isEmpty {
+            recentRevision += 1
+        }
     }
 
-    func toggleCategory(_ category: LiveCategory, modelContext: ModelContext) {
-        category.isEnabled.toggle()
+    func setCategoryEnabled(_ category: LiveCategory, isEnabled: Bool, modelContext: ModelContext) {
+        guard category.isEnabled != isEnabled else { return }
+        category.isEnabled = isEnabled
         try? modelContext.save()
         matchingRevision += 1
         onCategoriesChanged?(category.serverID)
+    }
+
+    func toggleCategory(_ category: LiveCategory, modelContext: ModelContext) {
+        setCategoryEnabled(category, isEnabled: !category.isEnabled, modelContext: modelContext)
     }
 
     func autoSelectSportsCategories(for serverID: UUID, modelContext: ModelContext) {
@@ -687,9 +706,10 @@ final class ServerStore {
 
         try? modelContext.save()
         recentRevision += 1
+        onChannelWatched?(channel.serverID, channel.streamID, watchedAt)
     }
 
-    func removeFromRecent(channelID: String, modelContext: ModelContext) {
+    func removeFromRecent(channelID: String, at removedAt: Date = .now, modelContext: ModelContext) {
         var descriptor = FetchDescriptor<LiveChannel>(
             predicate: #Predicate { $0.id == channelID }
         )
@@ -701,6 +721,7 @@ final class ServerStore {
         channel.lastWatchedAt = nil
         try? modelContext.save()
         recentRevision += 1
+        onRecentChannelRemoved?(channel.serverID, channel.streamID, removedAt)
     }
 
     func backfillRadioMetadata(modelContext: ModelContext, notifyChanges: Bool = true) async {
@@ -1172,6 +1193,9 @@ final class ServerStore {
         let serverID = server.id
         lastAutoCatalogFailureByServerID.removeValue(forKey: serverID)
         lastAutoEPGFailureByServerID.removeValue(forKey: serverID)
+        pendingSyncedEnabledCategoryIDs.removeValue(forKey: serverID)
+        pendingSyncedFavoriteStreamIDs.removeValue(forKey: serverID)
+        pendingSyncedRecentChannelsByServerID.removeValue(forKey: serverID)
         try? modelContext.delete(model: LiveCategory.self, where: #Predicate { $0.serverID == serverID })
         try? modelContext.delete(model: LiveChannel.self, where: #Predicate { $0.serverID == serverID })
         try? modelContext.delete(model: EPGProgram.self, where: #Predicate { $0.serverID == serverID })
@@ -1217,6 +1241,32 @@ final class ServerStore {
         if changed {
             favoritesRevision += 1
             matchingRevision += 1
+        }
+    }
+
+    func applySyncedRecentChannels(_ watchedAtByStreamID: [Int: Date], for serverID: UUID, modelContext: ModelContext) {
+        let descriptor = FetchDescriptor<LiveChannel>(
+            predicate: #Predicate { $0.serverID == serverID }
+        )
+        guard let channels = try? modelContext.fetch(descriptor) else { return }
+        var changed = false
+        for channel in channels {
+            let expected = watchedAtByStreamID[channel.streamID]
+            let matches = switch (channel.lastWatchedAt, expected) {
+            case (.some(let localDate), .some(let syncedDate)):
+                abs(localDate.timeIntervalSince(syncedDate)) <= 0.001
+            case (nil, nil):
+                true
+            default:
+                false
+            }
+            if !matches {
+                channel.lastWatchedAt = expected
+                changed = true
+            }
+        }
+        if changed {
+            recentRevision += 1
         }
     }
 

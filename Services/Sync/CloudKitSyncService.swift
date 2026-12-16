@@ -26,8 +26,25 @@ struct CloudKitSyncService: Sendable {
         static let server = "SyncedServer"
         static let categories = "SyncedServerCategories"
         static let favorites = "SyncedServerFavorites"
+        static let recentChannels = "SyncedServerRecentChannels"
         static let override = "SyncedChannelOverride"
         static let preferences = "SyncedPreferences"
+    }
+
+    private struct RecentChannelsWirePayload: Codable {
+        let entries: [SyncedRecentChannelItem]
+        let removals: [SyncedRemovedRecentItem]
+
+        init(entries: [SyncedRecentChannelItem], removals: [SyncedRemovedRecentItem]) {
+            self.entries = entries
+            self.removals = removals
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            entries = try container.decodeIfPresent([SyncedRecentChannelItem].self, forKey: .entries) ?? []
+            removals = try container.decodeIfPresent([SyncedRemovedRecentItem].self, forKey: .removals) ?? []
+        }
     }
 
     private var container: CKContainer {
@@ -86,11 +103,14 @@ struct CloudKitSyncService: Sendable {
         servers: [SyncedServerPayload] = [],
         categories: [SyncedCategoriesPayload] = [],
         favorites: [SyncedFavoritesPayload] = [],
+        recentChannels: [SyncedRecentChannelsPayload] = [],
         overrides: [SyncedChannelOverridePayload] = [],
         preferences: SyncedPreferencesPayload? = nil
     ) async throws {
         var records: [CKRecord] = []
-        records.reserveCapacity(servers.count + categories.count + favorites.count + overrides.count + 1)
+        records.reserveCapacity(
+            servers.count + categories.count + favorites.count + recentChannels.count + overrides.count + 1
+        )
 
         for server in servers {
             records.append(try makeServerRecord(from: server))
@@ -100,6 +120,9 @@ struct CloudKitSyncService: Sendable {
         }
         for favorite in favorites {
             records.append(try makeFavoritesRecord(from: favorite))
+        }
+        for recent in recentChannels {
+            records.append(try makeRecentChannelsRecord(from: recent))
         }
         for overrideItem in overrides {
             records.append(makeOverrideRecord(from: overrideItem))
@@ -182,6 +205,23 @@ struct CloudKitSyncService: Sendable {
         }
         record["serverID"] = payload.serverID.uuidString as NSString
         record["favoriteStreamIDsJSON"] = jsonString as NSString
+        record["updatedAt"] = payload.updatedAt as NSDate
+        return record
+    }
+
+    private func makeRecentChannelsRecord(from payload: SyncedRecentChannelsPayload) throws -> CKRecord {
+        let recordID = CKRecord.ID(
+            recordName: "recent:\(payload.serverID.uuidString)",
+            zoneID: Self.zoneID
+        )
+        let record = CKRecord(recordType: RecordType.recentChannels, recordID: recordID)
+        let wire = RecentChannelsWirePayload(entries: payload.entries, removals: payload.removals)
+        let jsonData = try JSONEncoder().encode(wire)
+        guard let jsonString = String(data: jsonData, encoding: .utf8) else {
+            throw CloudSyncServiceError.invalidRecordData("Failed to encode synced recent channels.")
+        }
+        record["serverID"] = payload.serverID.uuidString as NSString
+        record["recentChannelsJSON"] = jsonString as NSString
         record["updatedAt"] = payload.updatedAt as NSDate
         return record
     }
@@ -280,6 +320,22 @@ struct CloudKitSyncService: Sendable {
             snapshot.favoritesByServerID[serverID] = SyncedFavoritesPayload(
                 serverID: serverID,
                 favoriteStreamIDs: ids.sorted(),
+                updatedAt: updatedAt
+            )
+
+        case RecordType.recentChannels:
+            guard let idString = record["serverID"] as? String,
+                  let serverID = UUID(uuidString: idString),
+                  let json = record["recentChannelsJSON"] as? String,
+                  let data = json.data(using: .utf8),
+                  let wire = try? JSONDecoder().decode(RecentChannelsWirePayload.self, from: data) else {
+                return
+            }
+            let updatedAt = (record["updatedAt"] as? Date) ?? record.modificationDate ?? .now
+            snapshot.recentChannelsByServerID[serverID] = SyncedRecentChannelsPayload(
+                serverID: serverID,
+                entries: wire.entries,
+                removals: wire.removals,
                 updatedAt: updatedAt
             )
 

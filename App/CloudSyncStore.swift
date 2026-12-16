@@ -15,8 +15,22 @@ final class CloudSyncStore {
         var deletedServersByID: [String: SyncedServerPayload] = [:]
         var categoriesUpdatedAtByServerID: [String: Date] = [:]
         var favoritesUpdatedAtByServerID: [String: Date] = [:]
+        var removedRecentByServerID: [String: [SyncedRemovedRecentItem]] = [:]
         var overrideUpdatedAtByID: [String: Date] = [:]
         var preferencesUpdatedAt: Date?
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            serverUpdatedAtByID = try container.decodeIfPresent([String: Date].self, forKey: .serverUpdatedAtByID) ?? [:]
+            deletedServersByID = try container.decodeIfPresent([String: SyncedServerPayload].self, forKey: .deletedServersByID) ?? [:]
+            categoriesUpdatedAtByServerID = try container.decodeIfPresent([String: Date].self, forKey: .categoriesUpdatedAtByServerID) ?? [:]
+            favoritesUpdatedAtByServerID = try container.decodeIfPresent([String: Date].self, forKey: .favoritesUpdatedAtByServerID) ?? [:]
+            removedRecentByServerID = try container.decodeIfPresent([String: [SyncedRemovedRecentItem]].self, forKey: .removedRecentByServerID) ?? [:]
+            overrideUpdatedAtByID = try container.decodeIfPresent([String: Date].self, forKey: .overrideUpdatedAtByID) ?? [:]
+            preferencesUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .preferencesUpdatedAt)
+        }
     }
 
     private let service = CloudKitSyncService()
@@ -46,6 +60,7 @@ final class CloudSyncStore {
     @ObservationIgnored private var metadata: SyncMetadata
     @ObservationIgnored private var isApplyingRemoteChanges = false
     @ObservationIgnored private var isSyncInProgress = false
+    @ObservationIgnored private var hasPendingLocalSync = false
     @ObservationIgnored private var pushTask: Task<Void, Never>?
     @ObservationIgnored private var syncTask: Task<Void, Never>?
 
@@ -91,6 +106,12 @@ final class CloudSyncStore {
         serverStore.onFavoritesChanged = { [weak self] serverID in
             self?.handleLocalFavoritesChanged(serverID)
         }
+        serverStore.onChannelWatched = { [weak self] serverID, streamID, watchedAt in
+            self?.handleLocalChannelWatched(serverID: serverID, streamID: streamID, watchedAt: watchedAt)
+        }
+        serverStore.onRecentChannelRemoved = { [weak self] serverID, streamID, removedAt in
+            self?.handleLocalRecentChannelRemoved(serverID: serverID, streamID: streamID, removedAt: removedAt)
+        }
     }
 
     func syncNow(modelContext: ModelContext, appStore: AppStore, serverStore: ServerStore) async {
@@ -100,8 +121,16 @@ final class CloudSyncStore {
         guard !isSyncInProgress else { return }
 
         isSyncInProgress = true
+        hasPendingLocalSync = false
         status = .syncing
-        defer { isSyncInProgress = false }
+        var syncSucceeded = false
+        defer {
+            isSyncInProgress = false
+            if syncSucceeded && hasPendingLocalSync && isSyncEnabled {
+                hasPendingLocalSync = false
+                scheduleFullSync()
+            }
+        }
 
         let accountStatus = await service.checkAccountStatus()
         guard accountStatus == .available else {
@@ -139,6 +168,7 @@ final class CloudSyncStore {
                         metadata.deletedServersByID[serverID.uuidString] = remoteTombstone
                     }
                     metadata.serverUpdatedAtByID.removeValue(forKey: serverID.uuidString)
+                    metadata.removedRecentByServerID.removeValue(forKey: serverID.uuidString)
                     serverStore.deleteServer(existing, modelContext: modelContext, recordCloudDeletion: false)
                 }
             }
@@ -258,6 +288,37 @@ final class CloudSyncStore {
                 }
             }
 
+            // 3b. Merge recently watched channels across active servers.
+            let syncableServerIDs = activeServerIDs.subtracting(remoteDeletedIDs)
+            let serversWithLocalChannels = Set(
+                syncableServerIDs.filter { hasStoredChannels(serverID: $0, modelContext: modelContext) }
+            )
+            let recentMerge = CloudSyncMergeEngine.mergeRecentChannels(
+                activeServerIDs: syncableServerIDs,
+                serversWithLocalChannels: serversWithLocalChannels,
+                localByServerID: localSnapshot.recentChannelsByServerID,
+                remoteByServerID: remote.recentChannelsByServerID,
+                maxTotalEntries: ServerStore.maxRecentChannels
+            )
+            for serverID in syncableServerIDs {
+                if let mergedRemovals = recentMerge.mergedRemovalsByServerID[serverID], !mergedRemovals.isEmpty {
+                    metadata.removedRecentByServerID[serverID.uuidString] = mergedRemovals
+                } else {
+                    metadata.removedRecentByServerID.removeValue(forKey: serverID.uuidString)
+                }
+            }
+            for serverID in recentMerge.serverIDsToApplyLocally {
+                let mergedEntries = recentMerge.mergedEntriesByServerID[serverID] ?? []
+                let watchedAtByStreamID = Dictionary(
+                    uniqueKeysWithValues: mergedEntries.map { ($0.streamID, $0.lastWatchedAt) }
+                )
+                if serversWithLocalChannels.contains(serverID) {
+                    serverStore.applySyncedRecentChannels(watchedAtByStreamID, for: serverID, modelContext: modelContext)
+                } else {
+                    serverStore.pendingSyncedRecentChannelsByServerID[serverID] = watchedAtByStreamID
+                }
+            }
+
             // 4. Merge ChannelOverrides.
             let localOverrides = (try? modelContext.fetch(FetchDescriptor<ChannelOverride>())) ?? []
             let localOverridesByID = Dictionary(uniqueKeysWithValues: localOverrides.map { ($0.id, $0) })
@@ -369,6 +430,7 @@ final class CloudSyncStore {
                 servers: serverMerge.serversToPush,
                 categories: categoryPayloadsToPush,
                 favorites: favoritePayloadsToPush,
+                recentChannels: recentMerge.payloadsToPush,
                 overrides: overridePayloadsToPush,
                 preferences: preferencesToPush
             )
@@ -386,6 +448,7 @@ final class CloudSyncStore {
             let now = Date.now
             lastSyncedAt = now
             status = .synced(now)
+            syncSucceeded = true
 
             // 7. Auto-sync channel catalogs on newly pulled servers from iCloud.
             if !newlySyncedServerIDs.isEmpty {
@@ -442,6 +505,7 @@ final class CloudSyncStore {
             isDeleted: true
         )
         metadata.serverUpdatedAtByID.removeValue(forKey: server.id.uuidString)
+        metadata.removedRecentByServerID.removeValue(forKey: server.id.uuidString)
         metadata.deletedServersByID[server.id.uuidString] = tombstone
         persistMetadata()
         scheduleFullSync()
@@ -461,6 +525,50 @@ final class CloudSyncStore {
         scheduleFullSync()
     }
 
+    private func handleLocalChannelWatched(serverID: UUID, streamID: Int, watchedAt: Date) {
+        guard !isApplyingRemoteChanges else { return }
+        let key = serverID.uuidString
+        if var removals = metadata.removedRecentByServerID[key] {
+            let previousCount = removals.count
+            removals.removeAll { item in
+                item.streamID == streamID && watchedAt.timeIntervalSince(item.removedAt) > 0.001
+            }
+            if removals.count != previousCount {
+                if removals.isEmpty {
+                    metadata.removedRecentByServerID.removeValue(forKey: key)
+                } else {
+                    metadata.removedRecentByServerID[key] = removals
+                }
+                persistMetadata()
+            }
+        }
+        scheduleFullSync()
+    }
+
+    private func handleLocalRecentChannelRemoved(serverID: UUID, streamID: Int, removedAt: Date) {
+        guard !isApplyingRemoteChanges else { return }
+        let key = serverID.uuidString
+        var removals = metadata.removedRecentByServerID[key] ?? []
+        if let index = removals.firstIndex(where: { $0.streamID == streamID }) {
+            let maxDate = max(removals[index].removedAt, removedAt)
+            removals[index] = SyncedRemovedRecentItem(streamID: streamID, removedAt: maxDate)
+        } else {
+            removals.append(SyncedRemovedRecentItem(streamID: streamID, removedAt: removedAt))
+        }
+        removals.sort {
+            if $0.removedAt != $1.removedAt {
+                return $0.removedAt > $1.removedAt
+            }
+            return $0.streamID < $1.streamID
+        }
+        if removals.count > 100 {
+            removals = Array(removals.prefix(100))
+        }
+        metadata.removedRecentByServerID[key] = removals
+        persistMetadata()
+        scheduleFullSync()
+    }
+
     private func handleLocalPreferencesChanged() {
         guard !isApplyingRemoteChanges else { return }
         metadata.preferencesUpdatedAt = .now
@@ -470,6 +578,10 @@ final class CloudSyncStore {
 
     private func scheduleFullSync() {
         guard isSyncEnabled else { return }
+        if isSyncInProgress {
+            hasPendingLocalSync = true
+            return
+        }
         pushTask?.cancel()
         pushTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(800))
@@ -562,6 +674,36 @@ final class CloudSyncStore {
             snapshot.favoritesByServerID[server.id] = SyncedFavoritesPayload(
                 serverID: server.id,
                 favoriteStreamIDs: ids,
+                updatedAt: updatedAt
+            )
+        }
+
+        let recentChannels = (try? modelContext.fetch(
+            FetchDescriptor<LiveChannel>(
+                predicate: #Predicate { $0.lastWatchedAt != nil }
+            )
+        )) ?? []
+        var recentEntriesByServer: [UUID: [SyncedRecentChannelItem]] = [:]
+        for channel in recentChannels {
+            guard let watchedAt = channel.lastWatchedAt else { continue }
+            recentEntriesByServer[channel.serverID, default: []].append(
+                SyncedRecentChannelItem(streamID: channel.streamID, lastWatchedAt: watchedAt)
+            )
+        }
+        for server in activeServers {
+            let entries = (recentEntriesByServer[server.id] ?? []).sorted {
+                if $0.lastWatchedAt != $1.lastWatchedAt {
+                    return $0.lastWatchedAt > $1.lastWatchedAt
+                }
+                return $0.streamID < $1.streamID
+            }
+            let removals = metadata.removedRecentByServerID[server.id.uuidString] ?? []
+            guard !entries.isEmpty || !removals.isEmpty else { continue }
+            let updatedAt = (entries.map(\.lastWatchedAt) + removals.map(\.removedAt)).max() ?? server.createdAt
+            snapshot.recentChannelsByServerID[server.id] = SyncedRecentChannelsPayload(
+                serverID: server.id,
+                entries: entries,
+                removals: removals,
                 updatedAt: updatedAt
             )
         }

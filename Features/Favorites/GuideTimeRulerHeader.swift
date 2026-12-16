@@ -32,7 +32,7 @@ struct GuideTimeRulerHeader: View {
                 .offset(x: max(metrics.xOffset(for: now) - 3, 0), y: -1)
         }
         .frame(width: metrics.totalWidth, height: metrics.headerHeight, alignment: .leading)
-        .background(Theme.surfacePrimary)
+        .background(Theme.surfacePrimary, ignoresSafeAreaEdges: [])
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(Theme.borderHairline)
