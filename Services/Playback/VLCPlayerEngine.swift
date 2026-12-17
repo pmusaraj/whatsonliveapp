@@ -456,7 +456,7 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine {
             guard !isStopping else { return }
             _ = AudioSessionConfigurator.activatePlaybackSession(force: true)
             if !isPausedByUser, mediaPlayer != nil {
-                notifyFailure(message: "Media services were reset. Reconnecting...", recoverable: true)
+                notifyFailure(message: "Media services were reset.", recoverable: true)
             }
         }
     }
@@ -611,7 +611,7 @@ final class VLCPlayerEngine: NSObject, PlaybackEngine {
                     if let lastAdvanced = self.lastTimeAdvancedAt {
                         let stalledDuration = ContinuousClock.now - lastAdvanced
                         if stalledDuration > .seconds(12) {
-                            self.notifyFailure(message: "Stream stalled.", recoverable: true)
+                            self.notifyFailure(message: "Stream stalled while buffering.", recoverable: true)
                             break
                         } else if stalledDuration > .seconds(4) {
                             self.reportState(.buffering)

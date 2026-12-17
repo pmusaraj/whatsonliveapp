@@ -20,6 +20,8 @@ final class RadioPlaybackController {
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var failureObserverTask: Task<Void, Never>?
+    private var artworkLoadTask: Task<Void, Never>?
+    private var activeArtwork: MPMediaItemArtwork?
     private let audioSessionObserver = AudioSessionObserver()
     private var loadGeneration: UInt64 = 0
     private var isPausedByUser = false
@@ -54,6 +56,7 @@ final class RadioPlaybackController {
         activeContextTitle = contextTitle
         activeCompetition = competition
         activeQueue = queue.isEmpty ? [station] : queue
+        activeArtwork = NowPlayingArtworkBuilder.defaultRadioArtwork()
         errorMessage = nil
         playbackState = .connecting
 
@@ -85,6 +88,7 @@ final class RadioPlaybackController {
         configureRemoteCommandsIfNeeded()
         updateRemoteTrackAvailability()
         updateNowPlayingInfo(isPlaying: false)
+        loadStationArtworkIfAvailable(for: station, generation: generation)
 
         avPlayer.play()
         onStateChanged?()
@@ -168,6 +172,7 @@ final class RadioPlaybackController {
         activeContextTitle = nil
         activeCompetition = nil
         activeQueue = []
+        activeArtwork = nil
         errorMessage = nil
         playbackState = .idle
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -182,20 +187,36 @@ final class RadioPlaybackController {
         station: MatchedRadioStation,
         contextTitle: String?,
         competition: String?,
-        isPlaying: Bool
+        isPlaying: Bool,
+        artwork: MPMediaItemArtwork? = nil
     ) -> [String: Any] {
-        let title = (contextTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? contextTitle!
-            : station.station.showName
-        let artist = "\(station.station.name) · \(station.station.language.shortLabel)"
-        let album = (competition?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? competition!
-            : station.station.showName
+        let trimmedContext = contextTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedContext = trimmedContext.flatMap { $0.isEmpty ? nil : $0 }
+        let trimmedCompetition = competition?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCompetition = trimmedCompetition.flatMap { $0.isEmpty ? nil : $0 }
+
+        let title: String
+        let artist: String
+        let album: String
+        if let resolvedContext {
+            title = resolvedContext
+            artist = "\(station.station.name) · \(station.station.language.shortLabel)"
+            album = resolvedCompetition ?? station.station.showName
+        } else {
+            title = station.station.name
+            if !station.station.showName.isEmpty && station.station.showName != station.station.name {
+                artist = "\(station.station.showName) · \(station.station.language.shortLabel)"
+            } else {
+                artist = "\(station.station.language.displayName) · \(station.station.country)"
+            }
+            album = resolvedCompetition ?? "Sports Radio"
+        }
 
         return [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: artist,
             MPMediaItemPropertyAlbumTitle: album,
+            MPMediaItemPropertyArtwork: artwork ?? NowPlayingArtworkBuilder.defaultRadioArtwork(),
             MPNowPlayingInfoPropertyIsLiveStream: true,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
@@ -204,6 +225,8 @@ final class RadioPlaybackController {
 
     private func teardownPlayerOnly() {
         loadGeneration &+= 1
+        artworkLoadTask?.cancel()
+        artworkLoadTask = nil
         audioSessionObserver.stop()
         failureObserverTask?.cancel()
         failureObserverTask = nil
@@ -359,8 +382,31 @@ final class RadioPlaybackController {
             station: activeStation,
             contextTitle: activeContextTitle,
             competition: activeCompetition,
-            isPlaying: isPlaying
+            isPlaying: isPlaying,
+            artwork: activeArtwork
         )
+    }
+
+    private func loadStationArtworkIfAvailable(for station: MatchedRadioStation, generation: UInt64) {
+        artworkLoadTask?.cancel()
+        artworkLoadTask = nil
+
+        let trimmed = station.channel.iconURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed) else {
+            return
+        }
+
+        artworkLoadTask = Task { [weak self] in
+            guard let logo = await ChannelLogoCache.shared.loadImage(for: url, maxPixelSize: 600),
+                  !Task.isCancelled,
+                  let self,
+                  self.loadGeneration == generation,
+                  !self.isStopping else {
+                return
+            }
+            self.activeArtwork = NowPlayingArtworkBuilder.artwork(fromLogo: logo)
+            self.updateNowPlayingInfo(isPlaying: self.playbackState == .playing)
+        }
     }
 
     private func configureRemoteCommandsIfNeeded() {

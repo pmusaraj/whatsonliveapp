@@ -119,12 +119,13 @@ struct TVSearchView: View {
                 }
                 .background(Theme.canvasBackground)
             }
+            .tvPinTopTabBar()
             .searchable(text: $searchText, prompt: "Search games, teams, channels")
             .navigationDestination(for: SportsEvent.self) { event in
                 WatchEventView(initialEvent: event)
             }
             .task(id: serverStore.catalogRevision) {
-                channelBrowserVM.loadIfNeeded(
+                await channelBrowserVM.loadIfNeeded(
                     from: modelContext,
                     catalogRevision: serverStore.catalogRevision,
                     showAdultContent: appStore.showAdultContent

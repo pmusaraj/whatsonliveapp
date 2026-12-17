@@ -44,18 +44,23 @@ enum SportsCategoryDetector {
         "documentary", "religion", "shopping"
     ]
 
-    static func isAdultCategory(_ name: String) -> Bool {
-        let folded = name
+    private static func asciiFastFold(_ value: String) -> String {
+        if value.utf8.allSatisfy({ $0 < 128 }) {
+            return value.lowercased()
+        }
+        return value
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
             .lowercased()
+    }
+
+    static func isAdultCategory(_ name: String) -> Bool {
+        let folded = asciiFastFold(name)
         return adultKeywords.contains(where: { folded.contains($0) })
     }
 
     static func isPPVOrEventCategory(_ categoryName: String) -> Bool {
         guard !isAdultCategory(categoryName) else { return false }
-        let folded = categoryName
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            .lowercased()
+        let folded = asciiFastFold(categoryName)
 
         if folded.contains("box office") {
             let sportsBoxOfficeHints = ["sky", "tnt", "bt", "ppv", "fight", "boxing", "ufc", "sport"]
@@ -73,9 +78,7 @@ enum SportsCategoryDetector {
             return false
         }
 
-        let folded = categoryName
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            .lowercased()
+        let folded = asciiFastFold(categoryName)
 
         if sportsKeywords.contains(where: { folded.contains($0) }) {
             return true

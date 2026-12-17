@@ -61,6 +61,9 @@ struct SportsGridView: View {
                 let laterEvents = snapshot.laterEvents
                 let laterEventsCount = snapshot.laterEventsCount
                 let needsUpcomingResolved = !isUpcomingCollapsed || appStore.watchableOnly
+                let radioStations: [MatchedRadioStation] = servers.isEmpty
+                    ? []
+                    : radioGridStore.playableStations(for: appStore.preferredRadioLanguages)
 
                 VStack(spacing: 0) {
                     #if os(tvOS)
@@ -98,16 +101,19 @@ struct SportsGridView: View {
                             }
                         }
                     } filterBar: {
-                        SportFilterBar(
-                            editorsPicksCount: editorsPicksCount,
-                            sports: snapshot.sports,
-                            selectedFilter: $bindableAppStore.selectedHomeFilter
-                        )
+                        if allEventsCount > 0 || !radioStations.isEmpty {
+                            SportFilterBar(
+                                editorsPicksCount: editorsPicksCount,
+                                radioStationCount: radioStations.count,
+                                sports: snapshot.sports,
+                                selectedFilter: $bindableAppStore.selectedHomeFilter
+                            )
+                        }
                     }
                     #endif
 
-                    if appStore.selectedHomeFilter == .sportsRadio {
-                        SportsRadioView()
+                    if appStore.selectedHomeFilter == .sportsRadio && !radioStations.isEmpty {
+                        SportsRadioView(stations: radioStations)
                     } else {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
@@ -275,6 +281,11 @@ struct SportsGridView: View {
                 }
                 .onChange(of: sportCounts.map(\.sport)) { _, available in
                     if case .sport(let selected) = appStore.selectedHomeFilter, !available.contains(selected) {
+                        appStore.selectedHomeFilter = .editorsPicks
+                    }
+                }
+                .onChange(of: radioStations.isEmpty, initial: true) { _, isEmpty in
+                    if isEmpty && appStore.selectedHomeFilter == .sportsRadio {
                         appStore.selectedHomeFilter = .editorsPicks
                     }
                 }

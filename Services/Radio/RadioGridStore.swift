@@ -15,6 +15,7 @@ final class RadioGridStore {
     private(set) var isLoading = false
 
     @ObservationIgnored private var matchGeneration = 0
+    @ObservationIgnored var onMatchesChanged: (@MainActor () -> Void)?
 
     init(feedClient: HeyWhatsOnClient = HeyWhatsOnClient()) {
         self.feedClient = feedClient
@@ -30,7 +31,7 @@ final class RadioGridStore {
         defer { isLoading = false }
 
         if let result = await feedClient.fetchLiveSoccerRadioFeed(forceRefresh: forceRefresh) {
-            stations = result.stations.isEmpty ? BuiltInRadioStations.all : result.stations
+            stations = result.stations.isEmpty ? BuiltInRadioStations.all : Self.normalizedStations(result.stations)
             multiplexes = result.multiplexes
             events = result.events
             generatedAt = result.generatedAt
@@ -66,6 +67,50 @@ final class RadioGridStore {
 
         guard matchGeneration == generation, !Task.isCancelled else { return }
         matchedStationsByID = computed
+        onMatchesChanged?()
+    }
+
+    static func normalizedStations(_ rawStations: [RadioStation]) -> [RadioStation] {
+        guard !rawStations.contains(where: { $0.id == "radio:uk:talksport-2" }),
+              let index = rawStations.firstIndex(where: {
+                  $0.id == "radio:uk:talksport"
+                      && $0.tvgIDs.contains { $0.caseInsensitiveCompare("talkSPORT2.uk") == .orderedSame }
+              }) else {
+            return rawStations
+        }
+
+        let legacy = rawStations[index]
+        let filteredAliases = legacy.aliases.filter {
+            $0.caseInsensitiveCompare("talkSPORT 2") != .orderedSame
+                && $0.caseInsensitiveCompare("talkSPORT2") != .orderedSame
+        }
+        var updatedTVGIDs = legacy.tvgIDs.filter {
+            $0.caseInsensitiveCompare("talkSPORT2.uk") != .orderedSame
+                && $0.caseInsensitiveCompare("talkSPORT2.radio") != .orderedSame
+        }
+        if !updatedTVGIDs.contains(where: { $0.caseInsensitiveCompare("talkSPORT.radio") == .orderedSame }) {
+            updatedTVGIDs.insert("talkSPORT.radio", at: 0)
+        }
+
+        let updatedTalkSPORT = RadioStation(
+            id: legacy.id,
+            name: legacy.name,
+            shortName: legacy.shortName,
+            showName: legacy.showName,
+            language: legacy.language,
+            country: legacy.country,
+            mediaKind: legacy.mediaKind,
+            aliases: filteredAliases,
+            tvgIDs: updatedTVGIDs,
+            competitions: legacy.competitions
+        )
+
+        var normalized = rawStations
+        normalized[index] = updatedTalkSPORT
+        if let builtInTalkSPORT2 = BuiltInRadioStations.all.first(where: { $0.id == "radio:uk:talksport-2" }) {
+            normalized.insert(builtInTalkSPORT2, at: index + 1)
+        }
+        return normalized
     }
 
     func isStale(
@@ -112,11 +157,12 @@ final class RadioGridStore {
         var seenChannelIDs = Set<String>()
         var collected: [MatchedRadioStation] = []
         for stationID in event.radioStationIDs {
-            for match in matchedStations(for: stationID) where allowed.contains(match.station.language) {
-                if seenChannelIDs.insert(match.channel.id).inserted {
-                    collected.append(match)
-                }
+            guard let best = matchedStations(for: stationID).first,
+                  allowed.contains(best.station.language),
+                  seenChannelIDs.insert(best.channel.id).inserted else {
+                continue
             }
+            collected.append(best)
         }
 
         return collected.sorted { lhs, rhs in

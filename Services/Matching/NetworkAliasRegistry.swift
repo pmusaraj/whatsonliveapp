@@ -165,9 +165,13 @@ enum NetworkAliasRegistry {
     }
 
     static func canonicalLookupKey(_ input: String) -> String {
-        let folded = input
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            .lowercased()
+        let folded: String = if input.utf8.allSatisfy({ $0 < 128 }) {
+            input.lowercased()
+        } else {
+            input
+                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                .lowercased()
+        }
 
         let replacedPlus = folded
             .replacing("+", with: " plus ")

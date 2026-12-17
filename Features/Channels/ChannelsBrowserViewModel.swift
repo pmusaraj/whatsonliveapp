@@ -2,6 +2,23 @@ import Foundation
 import Observation
 import SwiftData
 
+private struct RawCategoryEntry: Sendable {
+    let id: String
+    let serverID: UUID
+    let name: String
+    let isAdult: Bool
+}
+
+private struct LoadedCatalogSnapshot: Sendable {
+    let items: [ChannelBrowserItem]
+    let allItemIndexByID: [String: Int]
+    let rawCategories: [RawCategoryEntry]
+    let orderedServerIDs: [UUID]
+    let serverNamesByID: [UUID: String]
+    let serverColorTokensByID: [UUID: ServerColorToken]
+    let serverCount: Int
+}
+
 @Observable
 @MainActor
 final class ChannelsBrowserViewModel {
@@ -11,13 +28,16 @@ final class ChannelsBrowserViewModel {
     private var allItems: [ChannelBrowserItem] = []
     private var allItemIndexByID: [String: Int] = [:]
     private var filteredItemIndexByID: [String: Int] = [:]
-    private var rawCategories: [(id: String, serverID: UUID, name: String, isAdult: Bool)] = []
+    private var rawCategories: [RawCategoryEntry] = []
     private var orderedServerIDs: [UUID] = []
     private var serverNamesByID: [UUID: String] = [:]
     private var serverColorTokensByID: [UUID: ServerColorToken] = [:]
     private var serverCount = 0
     private var loadedRevision: Int?
+    private var loadedEPGRevision: Int?
+    private var loadGeneration = 0
 
+    private(set) var isLoading = false
     private(set) var selectedServerID: UUID?
     private(set) var scope: ChannelsFilterScope = .all
     private(set) var showAdultContent = false
@@ -46,6 +66,29 @@ final class ChannelsBrowserViewModel {
         allItemIndexByID[channelID].map { allItems[$0] }
     }
 
+    func windowChannelIDs(around channelID: String, maxWindow: Int = 80) -> [String] {
+        let effectiveMax = max(maxWindow, 1)
+        guard !filteredItems.isEmpty else { return [channelID] }
+        if filteredItems.count <= effectiveMax {
+            var ids = filteredItems.map(\.id)
+            if filteredItemIndexByID[channelID] == nil {
+                ids.insert(channelID, at: 0)
+            }
+            return ids
+        }
+        guard let center = filteredItemIndexByID[channelID] else {
+            return [channelID] + filteredItems.prefix(effectiveMax - 1).map(\.id)
+        }
+        let half = effectiveMax / 2
+        var start = max(center - half, 0)
+        var end = min(start + effectiveMax, filteredItems.count)
+        if end - start < effectiveMax {
+            start = max(end - effectiveMax, 0)
+            end = min(start + effectiveMax, filteredItems.count)
+        }
+        return filteredItems[start..<end].map(\.id)
+    }
+
     var playbackContextTitle: String {
         guard let server = selectedServerOption else {
             return currentFilterLabel
@@ -61,23 +104,73 @@ final class ChannelsBrowserViewModel {
         self.displayLimit = self.pageSize
     }
 
-    func loadIfNeeded(from modelContext: ModelContext, catalogRevision: Int, showAdultContent: Bool) {
-        if loadedRevision == catalogRevision {
+    func loadIfNeeded(
+        from modelContext: ModelContext,
+        catalogRevision: Int,
+        epgRevision: Int = 0,
+        showAdultContent: Bool,
+        includeSearchText: Bool = true
+    ) async {
+        if loadedRevision == catalogRevision && loadedEPGRevision == epgRevision {
             updateShowAdultContent(showAdultContent)
             return
         }
 
-        let servers = (try? modelContext.fetch(FetchDescriptor<XtreamServer>(sortBy: [SortDescriptor(\.createdAt)]))) ?? []
-        let categories = (try? modelContext.fetch(FetchDescriptor<LiveCategory>(sortBy: [SortDescriptor(\.name)]))) ?? []
-        let channels = (try? modelContext.fetch(FetchDescriptor<LiveChannel>(sortBy: [SortDescriptor(\.name)]))) ?? []
+        if modelContext.hasChanges {
+            try? modelContext.save()
+        }
+
+        loadGeneration += 1
+        let generation = loadGeneration
+        let container = modelContext.container
+        if allItems.isEmpty {
+            isLoading = true
+        }
+        defer {
+            if generation == loadGeneration && isLoading {
+                isLoading = false
+            }
+        }
+
+        let snapshot = await Task.detached(priority: .userInitiated) {
+            Self.loadCatalogSnapshot(from: container, includeSearchText: includeSearchText)
+        }.value
+
+        guard !Task.isCancelled, generation == loadGeneration else { return }
+
+        allItems = snapshot.items
+        allItemIndexByID = snapshot.allItemIndexByID
+        rawCategories = snapshot.rawCategories
+        orderedServerIDs = snapshot.orderedServerIDs
+        serverNamesByID = snapshot.serverNamesByID
+        serverColorTokensByID = snapshot.serverColorTokensByID
+        serverCount = snapshot.serverCount
+
+        loadedRevision = catalogRevision
+        loadedEPGRevision = epgRevision
+        self.showAdultContent = showAdultContent
+        displayLimit = pageSize
+        isLoading = false
+        rebuildIndexesAndFilter()
+    }
+
+    nonisolated private static func loadCatalogSnapshot(
+        from container: ModelContainer,
+        includeSearchText: Bool
+    ) -> LoadedCatalogSnapshot {
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+
+        let servers = (try? context.fetch(FetchDescriptor<XtreamServer>(sortBy: [SortDescriptor(\.createdAt)]))) ?? []
+        let categories = (try? context.fetch(FetchDescriptor<LiveCategory>(sortBy: [SortDescriptor(\.name)]))) ?? []
+        let channels = (try? context.fetch(FetchDescriptor<LiveChannel>(sortBy: [SortDescriptor(\.name)]))) ?? []
 
         let serverSummaryByID = Dictionary(
             uniqueKeysWithValues: servers.map { ($0.id, (name: $0.name, colorToken: $0.colorToken)) }
         )
-        orderedServerIDs = servers.map(\.id)
-        serverNamesByID = serverSummaryByID.mapValues(\.name)
-        serverColorTokensByID = serverSummaryByID.mapValues(\.colorToken)
-        serverCount = servers.count
+        let orderedServerIDs = servers.map(\.id)
+        let serverNamesByID = serverSummaryByID.mapValues(\.name)
+        let serverColorTokensByID = serverSummaryByID.mapValues(\.colorToken)
 
         let adultCategoryIDs = Set(
             categories
@@ -85,8 +178,8 @@ final class ChannelsBrowserViewModel {
                 .map(\.id)
         )
 
-        rawCategories = categories.map { category in
-            (
+        let rawCategories = categories.map { category in
+            RawCategoryEntry(
                 id: category.id,
                 serverID: category.serverID,
                 name: category.name,
@@ -94,11 +187,19 @@ final class ChannelsBrowserViewModel {
             )
         }
 
-        allItems = channels.map { channel in
+        var items: [ChannelBrowserItem] = []
+        items.reserveCapacity(channels.count)
+        var indexMap: [String: Int] = [:]
+        indexMap.reserveCapacity(channels.count)
+
+        for channel in channels {
             let categoryKey = "\(channel.serverID.uuidString):\(channel.categoryID)"
             let serverInfo = serverSummaryByID[channel.serverID]
             let isAdult = adultCategoryIDs.contains(categoryKey) || SportsCategoryDetector.isAdultCategory(channel.name)
-            return ChannelBrowserItem(
+            let searchableText = includeSearchText
+                ? foldForSearch("\(channel.name) \(channel.categoryName) \(channel.epgChannelID)")
+                : ""
+            let item = ChannelBrowserItem(
                 id: channel.id,
                 serverID: channel.serverID,
                 serverName: serverInfo?.name ?? "Xtream Server",
@@ -114,15 +215,24 @@ final class ChannelsBrowserViewModel {
                 fpsLabel: channel.fpsHint.map { "\($0)fps" },
                 isAdult: isAdult,
                 isFavorite: channel.isFavorite,
-                searchableText: Self.foldForSearch("\(channel.name) \(channel.categoryName) \(channel.epgChannelID)")
+                searchableText: searchableText,
+                normalizedName: channel.normalizedName,
+                resolvedEPGChannelID: channel.resolvedEPGChannelID,
+                canonicalNetworkID: channel.canonicalNetworkID
             )
+            indexMap[item.id] = items.count
+            items.append(item)
         }
-        rebuildAllItemIndex()
 
-        loadedRevision = catalogRevision
-        self.showAdultContent = showAdultContent
-        displayLimit = pageSize
-        rebuildIndexesAndFilter()
+        return LoadedCatalogSnapshot(
+            items: items,
+            allItemIndexByID: indexMap,
+            rawCategories: rawCategories,
+            orderedServerIDs: orderedServerIDs,
+            serverNamesByID: serverNamesByID,
+            serverColorTokensByID: serverColorTokensByID,
+            serverCount: servers.count
+        )
     }
 
     func configure(
@@ -135,7 +245,9 @@ final class ChannelsBrowserViewModel {
     ) {
         allItems = items
         rebuildAllItemIndex()
-        rawCategories = categories
+        rawCategories = categories.map {
+            RawCategoryEntry(id: $0.id, serverID: $0.serverID, name: $0.name, isAdult: $0.isAdult)
+        }
         self.serverNamesByID = serverNamesByID
         self.serverColorTokensByID = serverColorTokensByID
         orderedServerIDs = serverOrder ?? serverNamesByID.keys.sorted { lhs, rhs in
@@ -211,8 +323,12 @@ final class ChannelsBrowserViewModel {
         }
     }
 
-    static func foldForSearch(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    nonisolated static func foldForSearch(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.utf8.allSatisfy({ $0 < 128 }) {
+            return trimmed.lowercased()
+        }
+        return trimmed
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
             .lowercased()
     }

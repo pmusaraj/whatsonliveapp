@@ -3,6 +3,8 @@ import SwiftUI
 struct ChannelBrowserRow: View {
     let item: ChannelBrowserItem
     var isPlaying: Bool = false
+    var currentProgram: LiveProgramSummary? = nil
+    var now: Date = .now
     let onPlay: () -> Void
     let onInspect: () -> Void
     let onToggleFavorite: () -> Void
@@ -10,7 +12,7 @@ struct ChannelBrowserRow: View {
     var body: some View {
         #if os(tvOS)
         Button(action: onPlay) {
-            HStack(spacing: 12) {
+            HStack(spacing: 16) {
                 ChannelLogoBadge(
                     iconURL: item.iconURL,
                     channelName: item.name,
@@ -29,8 +31,38 @@ struct ChannelBrowserRow: View {
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
                 }
+                .frame(width: currentProgram == nil ? nil : 460, alignment: .leading)
 
-                Spacer(minLength: 8)
+                if let currentProgram {
+                    Rectangle()
+                        .fill(Theme.subtleDivider)
+                        .frame(width: 1, height: 34)
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(currentProgram.title)
+                            .font(.callout)
+                            .fontWeight(.medium)
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+
+                        HStack(spacing: 10) {
+                            Text(currentProgram.timeRangeText)
+                                .font(.caption2)
+                                .monospacedDigit()
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+
+                            LiveProgressBar(
+                                progress: currentProgram.progress(at: now),
+                                tint: Theme.accentBlue
+                            )
+                            .frame(width: 140)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Spacer(minLength: 8)
+                }
 
                 HStack(spacing: 6) {
                     if item.region != .other {

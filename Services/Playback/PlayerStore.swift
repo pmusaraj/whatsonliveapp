@@ -81,6 +81,7 @@ final class PlayerStore: PlaybackEngineDelegate {
     private let connectTimeout: Duration
     private let stallTimeout: Duration
     private let pipStartupTimeout: Duration
+    private let stablePlaybackResetDelay: Duration
     private let failureClassifier: @Sendable (PlaybackRequest, String, String, String) async -> StreamFailureDiagnosis
 
     private var activeServer: ServerSummary?
@@ -88,6 +89,7 @@ final class PlayerStore: PlaybackEngineDelegate {
     private var requestedAutoDeinterlace = true
     private var requestedAllowsPiP = true
     private var hasFallenBackToVLCForCurrentChannel = false
+    private var hasStartedPlaybackForCurrentChannel = false
     private var hasDiagnosedCurrentChannelFailure = false
     private var isDiagnosingFailure = false
     private var visibleVideoSurfaceCount = 0
@@ -101,6 +103,8 @@ final class PlayerStore: PlaybackEngineDelegate {
     private var zapGeneration = 0
     private var lastRecordedWatchGeneration = -1
     private var reconnectAttempt = 0
+    private var initialRetryAttempt = 0
+    private var lastDiagnosedFailure: StreamFailureDiagnosis?
     private var consecutiveAudioOnlyTelemetryCount = 0
     private var lastTeardownAt: ContinuousClock.Instant?
     private var lastTeardownServerID: UUID?
@@ -109,6 +113,8 @@ final class PlayerStore: PlaybackEngineDelegate {
     private var connectTimeoutTask: Task<Void, Never>?
     @ObservationIgnored
     private var stallTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var stablePlaybackTask: Task<Void, Never>?
     private var failureDiagnosisTask: Task<Void, Never>?
     @ObservationIgnored
     private var pipStartupTask: Task<Void, Never>?
@@ -116,17 +122,24 @@ final class PlayerStore: PlaybackEngineDelegate {
     @ObservationIgnored
     private var audioRemoteCommandTargets: [(MPRemoteCommand, Any)] = []
     @ObservationIgnored
+    private var audioNowPlayingArtwork: MPMediaItemArtwork?
+    @ObservationIgnored
+    private var audioArtworkChannelID: String?
+    @ObservationIgnored
+    private var audioArtworkTask: Task<Void, Never>?
+    @ObservationIgnored
     var onPlaybackStarted: (@MainActor (String) -> Void)?
     @ObservationIgnored
     var onWillStartPlayback: (@MainActor () -> Void)?
 
     init(
         initialEngineType: PlaybackEngineType = .vlc,
-        sameServerTeardownDelay: Duration = .milliseconds(150),
-        reconnectDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)],
+        sameServerTeardownDelay: Duration = .milliseconds(300),
+        reconnectDelays: [Duration] = [.seconds(1), .seconds(2)],
         connectTimeout: Duration = .seconds(10),
         stallTimeout: Duration = .seconds(12),
         pipStartupTimeout: Duration = .seconds(2.5),
+        stablePlaybackResetDelay: Duration = .seconds(5),
         failureClassifier: @escaping @Sendable (PlaybackRequest, String, String, String) async -> StreamFailureDiagnosis = StreamFailureClassifier.diagnose,
         engineFactory: @escaping @MainActor (PlaybackEngineType) -> any PlaybackEngine = PlayerStore.defaultEngineFactory
     ) {
@@ -136,6 +149,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         self.connectTimeout = connectTimeout
         self.stallTimeout = stallTimeout
         self.pipStartupTimeout = pipStartupTimeout
+        self.stablePlaybackResetDelay = stablePlaybackResetDelay
         self.failureClassifier = failureClassifier
         let engine = engineFactory(initialEngineType)
         self.activeEngine = engine
@@ -274,12 +288,16 @@ final class PlayerStore: PlaybackEngineDelegate {
             zapGeneration += 1
             let failedGeneration = zapGeneration
             reconnectAttempt = 0
+            initialRetryAttempt = 0
+            lastDiagnosedFailure = nil
             reconnectTask?.cancel()
             reconnectTask = nil
             connectTimeoutTask?.cancel()
             connectTimeoutTask = nil
             stallTimeoutTask?.cancel()
             stallTimeoutTask = nil
+            stablePlaybackTask?.cancel()
+            stablePlaybackTask = nil
             failureDiagnosisTask?.cancel()
             failureDiagnosisTask = nil
             pipStartupTask?.cancel()
@@ -287,6 +305,7 @@ final class PlayerStore: PlaybackEngineDelegate {
             isStartingPiP = false
             isDetachedAudioActive = false
             shouldRestoreWhenPiPStarts = false
+            hasStartedPlaybackForCurrentChannel = false
             hasDiagnosedCurrentChannelFailure = false
             isDiagnosingFailure = false
             zapTask?.cancel()
@@ -340,12 +359,16 @@ final class PlayerStore: PlaybackEngineDelegate {
         zapGeneration += 1
         let generation = zapGeneration
         reconnectAttempt = 0
+        initialRetryAttempt = 0
+        lastDiagnosedFailure = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
         stallTimeoutTask?.cancel()
         stallTimeoutTask = nil
+        stablePlaybackTask?.cancel()
+        stablePlaybackTask = nil
         failureDiagnosisTask?.cancel()
         failureDiagnosisTask = nil
         pipStartupTask?.cancel()
@@ -353,6 +376,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         isStartingPiP = false
         isDetachedAudioActive = false
         shouldRestoreWhenPiPStarts = false
+        hasStartedPlaybackForCurrentChannel = false
         hasDiagnosedCurrentChannelFailure = false
         isDiagnosingFailure = false
         zapTask?.cancel()
@@ -471,12 +495,16 @@ final class PlayerStore: PlaybackEngineDelegate {
         zapGeneration += 1
         let generation = zapGeneration
         reconnectAttempt = 0
+        initialRetryAttempt = 0
+        lastDiagnosedFailure = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
         stallTimeoutTask?.cancel()
         stallTimeoutTask = nil
+        stablePlaybackTask?.cancel()
+        stablePlaybackTask = nil
         failureDiagnosisTask?.cancel()
         failureDiagnosisTask = nil
         pipStartupTask?.cancel()
@@ -488,6 +516,7 @@ final class PlayerStore: PlaybackEngineDelegate {
         activeChannel = nil
         activeServer = nil
         hasFallenBackToVLCForCurrentChannel = false
+        hasStartedPlaybackForCurrentChannel = false
         hasDiagnosedCurrentChannelFailure = false
         isDiagnosingFailure = false
         currentRequest = nil
@@ -678,11 +707,15 @@ final class PlayerStore: PlaybackEngineDelegate {
     func engineDidUpdateState(_ state: PlaybackState) {
         guard currentRequest != nil else { return }
         if case .failed = playbackState { return }
-        if reconnectAttempt > 0 && (state == .connecting || state == .buffering) {
+        if case .reconnecting = playbackState, state == .connecting || state == .buffering {
             return
         }
         guard playbackState != state else { return }
         playbackState = state
+        if state != .playing {
+            stablePlaybackTask?.cancel()
+            stablePlaybackTask = nil
+        }
         if state == .playing || state == .paused {
             connectTimeoutTask?.cancel()
             connectTimeoutTask = nil
@@ -692,7 +725,6 @@ final class PlayerStore: PlaybackEngineDelegate {
             failureDiagnosisTask = nil
             isDiagnosingFailure = false
         } else if state == .buffering,
-                  reconnectAttempt == 0,
                   !isDiagnosingFailure,
                   let request = currentRequest {
             scheduleStallTimeout(for: request, generation: zapGeneration)
@@ -701,9 +733,9 @@ final class PlayerStore: PlaybackEngineDelegate {
             stallTimeoutTask = nil
         }
         if state == .playing {
-            reconnectAttempt = 0
-            hasDiagnosedCurrentChannelFailure = false
+            hasStartedPlaybackForCurrentChannel = true
             errorMessage = nil
+            scheduleStablePlaybackResetIfNeeded()
             if let channelID = activeChannel?.channel.id {
                 healthTracker.recordSuccess(channelID: channelID)
                 if lastRecordedWatchGeneration != zapGeneration {
@@ -713,6 +745,39 @@ final class PlayerStore: PlaybackEngineDelegate {
             }
         }
         syncAudioNowPlayingInfoIfNeeded()
+    }
+
+    private func scheduleStablePlaybackResetIfNeeded() {
+        stablePlaybackTask?.cancel()
+        stablePlaybackTask = nil
+
+        if stablePlaybackResetDelay <= .zero {
+            resetRetryTracking()
+            return
+        }
+
+        let generation = zapGeneration
+        let requestURL = currentRequest?.url
+        let delay = stablePlaybackResetDelay
+        stablePlaybackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self,
+                  !Task.isCancelled,
+                  self.zapGeneration == generation,
+                  self.currentRequest?.url == requestURL,
+                  self.playbackState == .playing else {
+                return
+            }
+            self.stablePlaybackTask = nil
+            self.resetRetryTracking()
+        }
+    }
+
+    private func resetRetryTracking() {
+        reconnectAttempt = 0
+        initialRetryAttempt = 0
+        hasDiagnosedCurrentChannelFailure = false
+        lastDiagnosedFailure = nil
     }
 
     func engineDidUpdateTelemetry(_ telemetry: StreamTelemetry) {
@@ -775,7 +840,12 @@ final class PlayerStore: PlaybackEngineDelegate {
         handleEngineFailure(message: message, recoverable: recoverable, alreadyTornDown: false)
     }
 
-    private func handleEngineFailure(message: String, recoverable: Bool, alreadyTornDown: Bool) {
+    private func handleEngineFailure(
+        message: String,
+        recoverable: Bool,
+        alreadyTornDown: Bool,
+        isConnectTimeout: Bool = false
+    ) {
         guard let request = currentRequest else { return }
         if case .failed = playbackState { return }
         guard !isDiagnosingFailure else { return }
@@ -784,6 +854,8 @@ final class PlayerStore: PlaybackEngineDelegate {
         connectTimeoutTask = nil
         stallTimeoutTask?.cancel()
         stallTimeoutTask = nil
+        stablePlaybackTask?.cancel()
+        stablePlaybackTask = nil
 
         let generation = zapGeneration
         let categoryName = activeChannel?.channel.categoryName ?? ""
@@ -836,6 +908,7 @@ final class PlayerStore: PlaybackEngineDelegate {
                 }
                 self.isDiagnosingFailure = false
                 self.failureDiagnosisTask = nil
+                self.lastDiagnosedFailure = diagnosis
 
                 if !diagnosis.isRecoverable {
                     if self.fallbackToVLCIfPossible(for: request, requireAlternateURL: true) {
@@ -843,13 +916,23 @@ final class PlayerStore: PlaybackEngineDelegate {
                     }
                     self.failPlayback(for: request, message: diagnosis.message, kind: diagnosis.kind, generation: generation)
                 } else {
-                    self.continueRecoverableFailure(for: request, message: diagnosis.message, generation: generation)
+                    self.continueRecoverableFailure(
+                        for: request,
+                        message: diagnosis.message,
+                        generation: generation,
+                        isConnectTimeout: isConnectTimeout
+                    )
                 }
             }
             return
         }
 
-        continueRecoverableFailure(for: request, message: message, generation: generation)
+        continueRecoverableFailure(
+            for: request,
+            message: message,
+            generation: generation,
+            isConnectTimeout: isConnectTimeout
+        )
     }
 
     private func fallbackToVLCIfPossible(
@@ -868,16 +951,21 @@ final class PlayerStore: PlaybackEngineDelegate {
         }
 
         hasFallenBackToVLCForCurrentChannel = true
+        hasStartedPlaybackForCurrentChannel = false
         if vlcURL != request.url {
             hasDiagnosedCurrentChannelFailure = false
+            lastDiagnosedFailure = nil
         }
         reconnectAttempt = 0
+        initialRetryAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
         stallTimeoutTask?.cancel()
         stallTimeoutTask = nil
+        stablePlaybackTask?.cancel()
+        stablePlaybackTask = nil
         pipStartupTask?.cancel()
         pipStartupTask = nil
         isStartingPiP = false
@@ -937,28 +1025,45 @@ final class PlayerStore: PlaybackEngineDelegate {
     private func continueRecoverableFailure(
         for request: PlaybackRequest,
         message: String,
-        generation: Int
+        generation: Int,
+        isConnectTimeout: Bool
     ) {
         if fallbackToVLCIfPossible(for: request, requireAlternateURL: false) {
             return
         }
 
-        guard reconnectAttempt < reconnectDelays.count else {
-            let categoryName = activeChannel?.channel.categoryName ?? ""
-            let channelName = activeChannel?.channel.name ?? ""
-            let kind: PlaybackFailureKind
-            let finalMessage: String
-            if StreamFailureClassifier.isGeoBlockedHint(categoryName: categoryName, channelName: channelName) {
-                kind = .geoBlocked
-                finalMessage = "This channel appears to be geo-blocked in your region."
-            } else if message == "Connection timed out." {
-                kind = .timedOut
-                finalMessage = message
-            } else {
-                kind = .general
-                finalMessage = message
+        let retryTimeout = min(connectTimeout, .seconds(6))
+
+        if !hasStartedPlaybackForCurrentChannel {
+            if !isConnectTimeout && !reconnectDelays.isEmpty && initialRetryAttempt == 0 {
+                initialRetryAttempt = 1
+                playbackState = .connecting
+                let delay = min(reconnectDelays[0], .milliseconds(600))
+
+                reconnectTask?.cancel()
+                reconnectTask = Task { @MainActor [weak self] in
+                    if delay > .zero {
+                        try? await Task.sleep(for: delay)
+                    }
+                    guard let self, !Task.isCancelled, self.zapGeneration == generation else { return }
+                    guard let activeRequest = self.currentRequest else { return }
+                    await self.activeEngine.stopAndTeardown()
+                    guard !Task.isCancelled, self.zapGeneration == generation else { return }
+                    await self.activeEngine.load(activeRequest)
+                    guard !Task.isCancelled, self.zapGeneration == generation else { return }
+                    self.scheduleConnectTimeout(for: activeRequest, generation: generation, timeout: retryTimeout)
+                }
+                return
             }
-            failPlayback(for: request, message: finalMessage, kind: kind, generation: generation)
+
+            let finalFailure = resolvedFinalFailure(message: message, isConnectTimeout: isConnectTimeout)
+            failPlayback(for: request, message: finalFailure.message, kind: finalFailure.kind, generation: generation)
+            return
+        }
+
+        guard reconnectAttempt < reconnectDelays.count else {
+            let finalFailure = resolvedFinalFailure(message: message, isConnectTimeout: isConnectTimeout)
+            failPlayback(for: request, message: finalFailure.message, kind: finalFailure.kind, generation: generation)
             return
         }
 
@@ -978,19 +1083,57 @@ final class PlayerStore: PlaybackEngineDelegate {
             guard !Task.isCancelled, self.zapGeneration == generation else { return }
             await self.activeEngine.load(activeRequest)
             guard !Task.isCancelled, self.zapGeneration == generation else { return }
-            self.scheduleConnectTimeout(for: activeRequest, generation: generation)
+            self.scheduleConnectTimeout(for: activeRequest, generation: generation, timeout: retryTimeout)
         }
     }
 
-    private func scheduleConnectTimeout(for request: PlaybackRequest, generation: Int) {
+    private func resolvedFinalFailure(
+        message: String,
+        isConnectTimeout: Bool
+    ) -> (kind: PlaybackFailureKind, message: String) {
+        let categoryName = activeChannel?.channel.categoryName ?? ""
+        let channelName = activeChannel?.channel.name ?? ""
+
+        if StreamFailureClassifier.isGeoBlockedHint(categoryName: categoryName, channelName: channelName) {
+            return (.geoBlocked, "Geo-blocked in your region.")
+        }
+
+        if isConnectTimeout
+            || message == "Stream server didn't respond in time."
+            || message == "Connection timed out."
+            || lastDiagnosedFailure?.kind == .timedOut {
+            return (.timedOut, "Stream server didn't respond in time.")
+        }
+
+        if let diagnosed = lastDiagnosedFailure,
+           diagnosed.kind != .general
+               || (!diagnosed.message.isEmpty
+                   && diagnosed.message != "Stream failed to load."
+                   && diagnosed.message != "Stream failed to play.") {
+            return (diagnosed.kind, diagnosed.message)
+        }
+
+        if !hasStartedPlaybackForCurrentChannel
+            && (message == "Stream failed to load." || message == "Stream failed to play.") {
+            return (.general, "Stream couldn't be played or isn't broadcasting.")
+        }
+
+        return (.general, message)
+    }
+
+    private func scheduleConnectTimeout(
+        for request: PlaybackRequest,
+        generation: Int,
+        timeout: Duration? = nil
+    ) {
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
 
-        let timeout = connectTimeout
-        guard timeout > .zero, playbackState.isBusy, !isDiagnosingFailure else { return }
+        let effectiveTimeout = timeout ?? connectTimeout
+        guard effectiveTimeout > .zero, playbackState.isBusy, !isDiagnosingFailure else { return }
 
         connectTimeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: timeout)
+            try? await Task.sleep(for: effectiveTimeout)
             guard let self,
                   !Task.isCancelled,
                   self.zapGeneration == generation,
@@ -1007,7 +1150,12 @@ final class PlayerStore: PlaybackEngineDelegate {
                   self.currentRequest?.url == request.url else {
                 return
             }
-            self.handleEngineFailure(message: "Connection timed out.", recoverable: true, alreadyTornDown: true)
+            self.handleEngineFailure(
+                message: "Stream server didn't respond in time.",
+                recoverable: true,
+                alreadyTornDown: true,
+                isConnectTimeout: true
+            )
         }
     }
 
@@ -1036,7 +1184,7 @@ final class PlayerStore: PlaybackEngineDelegate {
                   self.currentRequest?.url == request.url else {
                 return
             }
-            self.handleEngineFailure(message: "Stream stalled.", recoverable: true, alreadyTornDown: true)
+            self.handleEngineFailure(message: "Stream stalled while buffering.", recoverable: true, alreadyTornDown: true)
         }
     }
 
@@ -1050,6 +1198,8 @@ final class PlayerStore: PlaybackEngineDelegate {
         connectTimeoutTask = nil
         stallTimeoutTask?.cancel()
         stallTimeoutTask = nil
+        stablePlaybackTask?.cancel()
+        stablePlaybackTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         failureDiagnosisTask?.cancel()
@@ -1078,6 +1228,30 @@ final class PlayerStore: PlaybackEngineDelegate {
         }
 
         configureAudioRemoteCommandsIfNeeded()
+        if audioArtworkChannelID != active.channel.id {
+            audioArtworkChannelID = active.channel.id
+            audioNowPlayingArtwork = NowPlayingArtworkBuilder.defaultRadioArtwork()
+            audioArtworkTask?.cancel()
+            audioArtworkTask = nil
+
+            let trimmedIcon = active.channel.iconURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedIcon.isEmpty, let url = URL(string: trimmedIcon) {
+                let targetChannelID = active.channel.id
+                audioArtworkTask = Task { [weak self] in
+                    guard let logo = await ChannelLogoCache.shared.loadImage(for: url, maxPixelSize: 600),
+                          !Task.isCancelled,
+                          let self,
+                          self.isPlayingAudioOnly,
+                          self.activeChannel?.channel.id == targetChannelID,
+                          self.playbackState.isActiveSession else {
+                        return
+                    }
+                    self.audioNowPlayingArtwork = NowPlayingArtworkBuilder.artwork(fromLogo: logo)
+                    self.syncAudioNowPlayingInfoIfNeeded()
+                }
+            }
+        }
+
         let artist = active.channel.categoryName.isEmpty
             ? active.serverName
             : "\(active.serverName) · \(active.channel.categoryName)"
@@ -1085,6 +1259,7 @@ final class PlayerStore: PlaybackEngineDelegate {
             MPMediaItemPropertyTitle: active.channel.name,
             MPMediaItemPropertyArtist: artist,
             MPMediaItemPropertyAlbumTitle: active.serverName,
+            MPMediaItemPropertyArtwork: audioNowPlayingArtwork ?? NowPlayingArtworkBuilder.defaultRadioArtwork(),
             MPNowPlayingInfoPropertyIsLiveStream: true,
             MPNowPlayingInfoPropertyPlaybackRate: playbackState == .playing ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
@@ -1136,6 +1311,10 @@ final class PlayerStore: PlaybackEngineDelegate {
     }
 
     private func teardownAudioNowPlayingIfOwned() {
+        audioArtworkTask?.cancel()
+        audioArtworkTask = nil
+        audioNowPlayingArtwork = nil
+        audioArtworkChannelID = nil
         guard audioRemoteCommandsConfigured else { return }
         for (command, target) in audioRemoteCommandTargets {
             command.removeTarget(target)

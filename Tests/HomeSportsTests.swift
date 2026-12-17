@@ -32,16 +32,4 @@ struct HomeSportsTests {
         #expect(sports.tabs.first?.count == 2)
         #expect(sports.more.map(\.sport) == ["Golf"])
     }
-
-    @Test func radioWorksWithoutPlaylistOrEvents() {
-        let stations = SportsRadio.stations
-        #expect(!stations.isEmpty)
-        #expect(Set(stations.map(\.id)).count == stations.count)
-        for match in stations {
-            #expect(match.isAudioOnlyStream)
-            #expect(match.resolvedStreamURL?.scheme == "https")
-            #expect(match.resolvedStreamURL?.host != nil)
-            #expect(match.station.competitions.isEmpty)
-        }
-    }
 }

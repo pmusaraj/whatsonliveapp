@@ -274,8 +274,20 @@ enum BuiltInRadioStations {
             language: .en,
             country: "UK",
             mediaKind: .visualRadio,
-            aliases: ["talkSPORT", "talkSPORT Live", "talkSPORT 2", "talkSPORT International"],
-            tvgIDs: ["talkSPORT.uk", "talkSPORT2.uk"],
+            aliases: ["talkSPORT", "talkSPORT Live", "talkSPORT International"],
+            tvgIDs: ["talkSPORT.radio", "talkSPORT.uk"],
+            competitions: ["Premier League", "EFL Championship", "FA Cup", "EFL Cup", "Champions League", "Europa League", "Conference League", "FIFA World Cup"]
+        ),
+        RadioStation(
+            id: "radio:uk:talksport-2",
+            name: "talkSPORT 2",
+            shortName: "talkSPORT 2",
+            showName: "GameDay & Live Commentary",
+            language: .en,
+            country: "UK",
+            mediaKind: .radioOnly,
+            aliases: ["talkSPORT 2", "talkSPORT2"],
+            tvgIDs: ["talkSPORT2.uk", "talkSPORT2.radio"],
             competitions: ["Premier League", "EFL Championship", "FA Cup", "EFL Cup", "Champions League", "Europa League", "Conference League", "FIFA World Cup"]
         )
     ]

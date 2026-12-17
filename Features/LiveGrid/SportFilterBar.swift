@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SportFilterBar: View {
     let editorsPicksCount: Int
+    var radioStationCount: Int = 0
     let sports: HomeSports
     @Binding var selectedFilter: HomeFeedFilter
     var horizontalPadding: Double = Theme.screenPadding
@@ -27,18 +28,24 @@ struct SportFilterBar: View {
                 )
 
                 #if os(iOS)
-                SportFilterPill(
-                    title: SportsRadio.title,
-                    systemImage: "radio",
-                    count: nil,
-                    isSelected: selectedFilter == .sportsRadio,
-                    action: { selectedFilter = .sportsRadio }
-                )
+                if radioStationCount > 0 {
+                    SportFilterPill(
+                        title: "Sports Radio",
+                        systemImage: "radio",
+                        count: radioStationCount,
+                        isSelected: selectedFilter == .sportsRadio,
+                        action: {
+                            selectedFilter = selectedFilter == .sportsRadio ? .editorsPicks : .sportsRadio
+                        }
+                    )
+                }
 
-                Rectangle()
-                    .fill(Theme.editorialRule)
-                    .frame(width: 1, height: 14)
-                    .padding(.horizontal, 2)
+                if !sports.tabs.isEmpty || !sports.more.isEmpty {
+                    Rectangle()
+                        .fill(Theme.editorialRule)
+                        .frame(width: 1, height: 14)
+                        .padding(.horizontal, 2)
+                }
                 #endif
 
                 ForEach(sports.tabs, id: \.sport) { entry in
@@ -63,16 +70,45 @@ struct SportFilterBar: View {
                             }
                         }
                     } label: {
-                        Label(selected?.sport ?? "More", systemImage: "chevron.down")
-                            .font(.subheadline)
-                            .foregroundStyle(selected == nil ? Theme.textPrimary : Theme.canvasBackground)
-                            .padding(.horizontal, 12)
-                            #if os(tvOS)
-                            .frame(minHeight: 48)
-                            #else
-                            .frame(minHeight: Theme.filterPillMinHeight)
-                            #endif
-                            .background(selected == nil ? Theme.surfacePrimary : Theme.editorialInkWarm, in: Capsule())
+                        HStack(spacing: 4) {
+                            Text(selected?.sport ?? "More")
+                                #if os(tvOS)
+                                .font(.subheadline)
+                                .bold(selected != nil)
+                                #else
+                                .font(.system(size: 12.5, weight: selected == nil ? .medium : .semibold))
+                                #endif
+
+                            Image(systemName: "chevron.down")
+                                #if os(tvOS)
+                                .font(.caption)
+                                #else
+                                .font(.system(size: 10, weight: .semibold))
+                                #endif
+                        }
+                        .foregroundStyle(selected == nil ? Theme.textPrimary : Theme.canvasBackground)
+                        #if os(tvOS)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 48)
+                        .background(selected == nil ? Theme.surfacePrimary : Theme.editorialInkWarm, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(selected == nil ? Theme.borderHairline : Color.clear, lineWidth: 0.75)
+                        }
+                        #else
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .frame(minHeight: Theme.filterPillMinHeight)
+                        .background(
+                            selected == nil ? Theme.surfacePrimary : Theme.editorialInkWarm,
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(selected == nil ? Theme.borderHairline : Color.clear, lineWidth: 0.75)
+                        }
+                        #endif
                     }
                 }
             }

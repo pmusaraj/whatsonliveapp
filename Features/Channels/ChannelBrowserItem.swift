@@ -17,4 +17,7 @@ struct ChannelBrowserItem: Identifiable, Hashable, Sendable {
     let isAdult: Bool
     var isFavorite: Bool
     let searchableText: String
+    var normalizedName: String = ""
+    var resolvedEPGChannelID: String = ""
+    var canonicalNetworkID: String? = nil
 }

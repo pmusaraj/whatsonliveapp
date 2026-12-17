@@ -442,13 +442,25 @@ struct RootView: View {
                 subtitle: subtitle,
                 playbackState: radioPlaybackController.playbackState,
                 showsMuteButton: false,
-                onOpenSource: nil,
+                onOpenSource: streamingRadioOpenSource,
                 onTogglePlayPause: radioPlaybackController.togglePlayPause,
                 onToggleMute: nil,
-                onRetry: nil,
+                onRetry: { radioPlaybackController.play() },
                 onStop: { radioPlaybackController.stop() }
             )
         }
+    }
+
+    private var streamingRadioOpenSource: (() -> Void)? {
+        #if !os(tvOS)
+        guard !servers.isEmpty,
+              !radioGridStore.playableStations(for: appStore.preferredRadioLanguages).isEmpty else {
+            return nil
+        }
+        return openStreamingRadioSource
+        #else
+        nil
+        #endif
     }
 
     private func retryDetachedRadio() {
@@ -503,6 +515,16 @@ struct RootView: View {
     }
 
     #if !os(tvOS)
+    private func openStreamingRadioSource() {
+        guard !servers.isEmpty,
+              !radioGridStore.playableStations(for: appStore.preferredRadioLanguages).isEmpty else {
+            return
+        }
+        navigationPath = NavigationPath()
+        appStore.selectedHomeFilter = .sportsRadio
+        selectTab(.live)
+    }
+
     private var radioBarBottomPadding: CGFloat {
         if !isRegularWidth && navigationPath.isEmpty {
             return FloatingLiquidGlassTabBar.compactBarHeight

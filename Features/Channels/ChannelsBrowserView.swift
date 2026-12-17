@@ -2,19 +2,32 @@ import SwiftData
 import SwiftUI
 
 struct ChannelsBrowserView: View {
+    private static var defaultBrowserPageSize: Int {
+        #if os(tvOS)
+        100
+        #else
+        ChannelsBrowserViewModel.defaultPageSize
+        #endif
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.modelContext) private var modelContext
     @Environment(AppStore.self) private var appStore
     @Environment(ServerStore.self) private var serverStore
+    @Environment(SportsGridStore.self) private var sportsGridStore
     @Environment(PlayerStore.self) private var playerStore
 
     @Query(sort: \XtreamServer.createdAt) private var servers: [XtreamServer]
 
-    @State private var viewModel = ChannelsBrowserViewModel()
+    @State private var viewModel = ChannelsBrowserViewModel(pageSize: defaultBrowserPageSize)
     @State private var searchText = ""
     #if os(tvOS)
     @State private var tvSession: TVChannelSession?
+    @State private var liveProgramsByChannelID: [String: LiveProgramSummary] = [:]
+    @State private var cachedLocalEPG: (epgRevision: Int, minuteBucket: Int, map: [String: [EPGProgramSnapshot]])?
+    @State private var currentTime = Date.now
+    @State private var epgRefreshTick = 0
     #else
     @State private var isSearchPresented = false
     @State private var playingItem: ChannelBrowserItem?
@@ -71,8 +84,20 @@ struct ChannelsBrowserView: View {
     }
 
     private var catalogLoadTrigger: String {
-        "\(serverStore.catalogRevision)|\(shouldLoadCatalog)"
+        "\(serverStore.catalogRevision)|\(serverStore.epgRevision)|\(shouldLoadCatalog)"
     }
+
+    private var listScrollResetToken: String {
+        "\(viewModel.selectedServerID?.uuidString ?? "all")|\(viewModel.scope.id)"
+    }
+
+    #if os(tvOS)
+    private var tvEPGTrigger: String {
+        let firstID = viewModel.displayedItems.first?.id ?? ""
+        let lastID = viewModel.displayedItems.last?.id ?? ""
+        return "\(serverStore.catalogRevision)|\(serverStore.epgRevision)|\(sportsGridStore.matchRevision)|\(viewModel.displayedItems.count)|\(firstID)|\(lastID)|\(epgRefreshTick)"
+    }
+    #endif
 
     var body: some View {
         #if os(tvOS)
@@ -176,7 +201,10 @@ struct ChannelsBrowserView: View {
                         #endif
 
                         if viewModel.displayedItems.isEmpty {
-                            if !searchText.isEmpty {
+                            if viewModel.isLoading {
+                                ProgressView("Loading channels...")
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else if !searchText.isEmpty {
                                 ContentUnavailableView.search(text: searchText)
                             } else {
                                 ContentUnavailableView {
@@ -189,11 +217,14 @@ struct ChannelsBrowserView: View {
                             ChannelBrowserListView(
                                 items: viewModel.displayedItems,
                                 playingChannelID: activePlayingChannelID,
+                                scrollResetToken: listScrollResetToken,
+                                currentProgramsByChannelID: tvCurrentProgramsByChannelID,
+                                now: tvCurrentTime,
                                 onPlay: { item in
                                     #if os(tvOS)
                                     tvSession = TVChannelSession.build(
                                         initialChannelID: item.id,
-                                        orderedChannelIDs: viewModel.filteredItems.map(\.id),
+                                        orderedChannelIDs: viewModel.windowChannelIDs(around: item.id),
                                         contextTitle: viewModel.playbackContextTitle,
                                         modelContext: modelContext,
                                         serversByID: serversByID
@@ -229,12 +260,32 @@ struct ChannelsBrowserView: View {
         #endif
         .task(id: catalogLoadTrigger) {
             guard shouldLoadCatalog else { return }
-            viewModel.loadIfNeeded(
+            #if os(tvOS)
+            let includeSearchText = false
+            #else
+            let includeSearchText = true
+            #endif
+            await viewModel.loadIfNeeded(
                 from: modelContext,
                 catalogRevision: serverStore.catalogRevision,
-                showAdultContent: appStore.showAdultContent
+                epgRevision: serverStore.epgRevision,
+                showAdultContent: appStore.showAdultContent,
+                includeSearchText: includeSearchText
             )
         }
+        #if os(tvOS)
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled else { break }
+                currentTime = .now
+                epgRefreshTick &+= 1
+            }
+        }
+        .task(id: tvEPGTrigger) {
+            await resolveDisplayedLivePrograms()
+        }
+        #endif
         .task(id: searchText) {
             if !searchText.isEmpty {
                 try? await Task.sleep(for: .milliseconds(120))
@@ -304,6 +355,91 @@ struct ChannelsBrowserView: View {
         descriptor.fetchLimit = 1
         return try? modelContext.fetch(descriptor).first
     }
+
+    #if os(tvOS)
+    private var tvCurrentProgramsByChannelID: [String: LiveProgramSummary] {
+        liveProgramsByChannelID
+    }
+
+    private var tvCurrentTime: Date {
+        currentTime
+    }
+
+    private func resolveDisplayedLivePrograms() async {
+        let items = viewModel.displayedItems
+        guard !items.isEmpty else {
+            liveProgramsByChannelID = [:]
+            return
+        }
+        let now = Date.now
+        currentTime = now
+        let epgRevision = serverStore.epgRevision
+        let minuteBucket = Int(now.timeIntervalSince1970 / 60)
+
+        let localEPGByKey: [String: [EPGProgramSnapshot]]
+        if let cachedLocalEPG,
+           cachedLocalEPG.epgRevision == epgRevision,
+           cachedLocalEPG.minuteBucket == minuteBucket {
+            localEPGByKey = cachedLocalEPG.map
+        } else {
+            if modelContext.hasChanges {
+                try? modelContext.save()
+            }
+            let fetched = await LiveEPGResolver.fetchLiveLocalEPGByKeyAsync(
+                from: modelContext.container,
+                at: now
+            )
+            guard !Task.isCancelled else { return }
+            cachedLocalEPG = (epgRevision: epgRevision, minuteBucket: minuteBucket, map: fetched)
+            localEPGByKey = fetched
+        }
+
+        let liveEventsByChannelID = LiveEPGResolver.liveSportsEventsByChannelID(
+            events: sportsGridStore.events,
+            matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
+            at: now
+        )
+        let schedulesSnapshot = sportsGridStore.heyWhatsOnChannelSchedules
+        let initial = await LiveEPGResolver.resolveCurrentProgramsAsync(
+            for: items,
+            localEPGByKey: localEPGByKey,
+            heyWhatsOnSchedules: schedulesSnapshot,
+            liveEventsByChannelID: liveEventsByChannelID,
+            at: now
+        )
+        guard !Task.isCancelled else { return }
+        liveProgramsByChannelID = initial
+
+        let hasUnmatchedItems = items.contains { initial[$0.id] == nil }
+        if hasUnmatchedItems && sportsGridStore.heyWhatsOnChannelSchedules.isEmpty {
+            let targetRegions = LiveEPGResolver.targetRegions(
+                for: items.map(\.region),
+                preferredRegions: appStore.preferredRegions
+            )
+            let schedules = await sportsGridStore.loadChannelSchedules(for: targetRegions)
+            guard !Task.isCancelled, !schedules.isEmpty else { return }
+            let updatedNow = Date.now
+            currentTime = updatedNow
+            let updated = await LiveEPGResolver.resolveCurrentProgramsAsync(
+                for: viewModel.displayedItems,
+                localEPGByKey: localEPGByKey,
+                heyWhatsOnSchedules: schedules,
+                liveEventsByChannelID: liveEventsByChannelID,
+                at: updatedNow
+            )
+            guard !Task.isCancelled else { return }
+            liveProgramsByChannelID = updated
+        }
+    }
+    #else
+    private var tvCurrentProgramsByChannelID: [String: LiveProgramSummary] {
+        [:]
+    }
+
+    private var tvCurrentTime: Date {
+        .now
+    }
+    #endif
 
     #if !os(tvOS)
     private func toggleSearch() {

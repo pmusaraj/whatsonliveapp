@@ -35,7 +35,7 @@ struct FavoritesGuideView: View {
     #endif
     @State private var inspectedChannel: LiveChannel?
     @State private var selectedProgram: GuideProgram?
-    @State private var horizontalScrollOffset: Double = 0
+    @State private var horizontalScrollState = GuideHorizontalScrollState()
 
     private var usesRegularWidthMetrics: Bool {
         #if os(tvOS)
@@ -161,10 +161,11 @@ struct FavoritesGuideView: View {
                         HStack(spacing: 0) {
                             cornerHeader(metrics: metrics)
 
-                            GuideTimeRulerHeader(metrics: metrics, now: now)
-                                .offset(x: -horizontalScrollOffset)
-                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                                .clipped()
+                            PinnedGuideTimeRulerHeader(
+                                metrics: metrics,
+                                now: now,
+                                scrollState: horizontalScrollState
+                            )
                         }
                         .frame(height: metrics.headerHeight)
 
@@ -229,8 +230,8 @@ struct FavoritesGuideView: View {
                                 .onScrollGeometryChange(for: Double.self) { geometry in
                                     max(0, geometry.contentOffset.x + geometry.contentInsets.leading)
                                 } action: { _, newOffset in
-                                    if abs(horizontalScrollOffset - newOffset) > 0.5 {
-                                        horizontalScrollOffset = newOffset
+                                    if abs(horizontalScrollState.offset - newOffset) > 0.5 {
+                                        horizontalScrollState.offset = newOffset
                                     }
                                 }
                             }

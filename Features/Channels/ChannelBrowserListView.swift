@@ -3,6 +3,9 @@ import SwiftUI
 struct ChannelBrowserListView: View {
     let items: [ChannelBrowserItem]
     var playingChannelID: String? = nil
+    var scrollResetToken: String = ""
+    var currentProgramsByChannelID: [String: LiveProgramSummary] = [:]
+    var now: Date = .now
     let onPlay: (ChannelBrowserItem) -> Void
     let onInspect: (ChannelBrowserItem) -> Void
     let onToggleFavorite: (ChannelBrowserItem) -> Void
@@ -16,6 +19,8 @@ struct ChannelBrowserListView: View {
                     ChannelBrowserRow(
                         item: item,
                         isPlaying: playingChannelID == item.id,
+                        currentProgram: currentProgramsByChannelID[item.id],
+                        now: now,
                         onPlay: { onPlay(item) },
                         onInspect: { onInspect(item) },
                         onToggleFavorite: { onToggleFavorite(item) }
@@ -28,6 +33,7 @@ struct ChannelBrowserListView: View {
             .padding(.horizontal, Theme.screenPadding)
             .padding(.vertical, 14)
         }
+        .id(scrollResetToken)
         .clipped()
         #else
         List(items) { item in
@@ -44,6 +50,7 @@ struct ChannelBrowserListView: View {
                 onRowAppear(item.id)
             }
         }
+        .id(scrollResetToken)
         .platformGroupedListStyle()
         .platformHideScrollBackground()
         .platformCompactListTopMargin()

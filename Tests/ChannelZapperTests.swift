@@ -102,10 +102,10 @@ struct ChannelZapperTests {
         #expect(store.activeChannel?.channel.streamID == 203)
     }
 
-    @Test("Retries recoverable failures then marks channel failed and suggests next healthy channel")
+    @Test("Silently retries recoverable initial connect once without reconnecting banner then fails and suggests next healthy channel")
     func retriesAndSelectsNextHealthyChannel() async throws {
         let mock = MockPlaybackEngine()
-        mock.failRemainingCount = 3
+        mock.autoEmitPlayingOnLoad = false
         let store = PlayerStore(
             initialEngineType: .vlc,
             sameServerTeardownDelay: .zero,
@@ -121,6 +121,15 @@ struct ChannelZapperTests {
         let ch2 = makeMatchedChannel(serverID: server.id, streamID: 302, name: "Backup Feed")
 
         store.zap(to: ch1, server: server, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { mock.loadedRequests.count == 1 }
+
+        // First initial connect failure triggers one silent retry while staying in .connecting.
+        store.engineDidFail(message: "Simulated stream error", recoverable: true)
+        await waitUntil { mock.loadedRequests.count == 2 }
+        #expect(store.playbackState == .connecting)
+
+        // Second initial failure finishes without escalating to .reconnecting.
+        store.engineDidFail(message: "Simulated stream error", recoverable: true)
         await waitUntil {
             if case .failed = store.playbackState {
                 return true
@@ -128,9 +137,11 @@ struct ChannelZapperTests {
             return false
         }
 
-        #expect(mock.loadedRequests.count == 3)
+        #expect(mock.loadedRequests.count == 2)
+        #expect(store.playbackState == .failed("Simulated stream error", kind: .general))
         #expect(store.healthTracker.isRecentlyFailed(ch1.channel.id))
 
+        mock.autoEmitPlayingOnLoad = true
         store.zapToNextHealthyChannel(
             in: [ch1, ch2],
             serversByID: [server.id: server],
@@ -214,14 +225,14 @@ struct ChannelZapperTests {
         #expect(store.healthTracker.isRecentlyFailed(ch1.channel.id))
     }
 
-    @Test("Times out hung stream and stops active engine")
+    @Test("Times out hung stream without retrying on initial connect and stops active engine")
     func timesOutHungStreamAndStopsEngine() async throws {
         let mock = MockPlaybackEngine()
         mock.autoEmitPlayingOnLoad = false
         let store = PlayerStore(
             initialEngineType: .vlc,
             sameServerTeardownDelay: .zero,
-            reconnectDelays: [],
+            reconnectDelays: [.zero, .zero],
             connectTimeout: .milliseconds(40),
             failureClassifier: { _, message, _, _ in
                 StreamFailureDiagnosis(kind: .general, message: message, isRecoverable: true)
@@ -234,11 +245,12 @@ struct ChannelZapperTests {
 
         store.zap(to: ch1, server: server, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
         await waitUntil {
-            store.playbackState == .failed("Connection timed out.", kind: .timedOut)
+            store.playbackState == .failed("Stream server didn't respond in time.", kind: .timedOut)
                 && mock.events.last == "stop"
         }
 
-        #expect(store.playbackState == .failed("Connection timed out.", kind: .timedOut))
+        #expect(store.playbackState == .failed("Stream server didn't respond in time.", kind: .timedOut))
+        #expect(mock.loadedRequests.count == 1)
         #expect(mock.events.last == "stop")
         #expect(store.healthTracker.isRecentlyFailed(ch1.channel.id))
     }
@@ -254,7 +266,7 @@ struct ChannelZapperTests {
         )
         #expect(explicitGeo403 == StreamFailureDiagnosis(
             kind: .geoBlocked,
-            message: "This channel is geo-blocked in your region.",
+            message: "Geo-blocked in your region.",
             isRecoverable: false
         ))
 
@@ -264,31 +276,78 @@ struct ChannelZapperTests {
         )
         #expect(plain403 == StreamFailureDiagnosis(
             kind: .geoBlocked,
-            message: "Access denied (HTTP 403). This channel may be geo-blocked in your region.",
+            message: "Access denied (HTTP 403). Likely geo-blocked or expired.",
             isRecoverable: false
         ))
 
         let status451 = StreamFailureClassifier.classifyHTTPStatus(451, fallbackMessage: "Stream failed")
-        #expect(status451.kind == .geoBlocked)
-        #expect(!status451.isRecoverable)
+        #expect(status451 == StreamFailureDiagnosis(
+            kind: .geoBlocked,
+            message: "Geo-blocked in your region.",
+            isRecoverable: false
+        ))
 
         let status204 = StreamFailureClassifier.classifyHTTPStatus(204, fallbackMessage: "Stream failed")
-        #expect(status204.kind == .geoBlocked)
-        #expect(!status204.isRecoverable)
+        #expect(status204 == StreamFailureDiagnosis(
+            kind: .geoBlocked,
+            message: "Blacked out or restricted in your region.",
+            isRecoverable: false
+        ))
 
         let status404 = StreamFailureClassifier.classifyHTTPStatus(404, fallbackMessage: "Stream failed")
-        #expect(status404.kind == .unavailable)
-        #expect(!status404.isRecoverable)
+        #expect(status404 == StreamFailureDiagnosis(
+            kind: .unavailable,
+            message: "Channel is offline or removed (HTTP 404).",
+            isRecoverable: false
+        ))
 
         let status401 = StreamFailureClassifier.classifyHTTPStatus(401, fallbackMessage: "Stream failed")
-        #expect(status401.kind == .unavailable)
-        #expect(!status401.isRecoverable)
+        #expect(status401 == StreamFailureDiagnosis(
+            kind: .unavailable,
+            message: "Server rejected login credentials (HTTP 401).",
+            isRecoverable: false
+        ))
+
+        let status402 = StreamFailureClassifier.classifyHTTPStatus(402, fallbackMessage: "Stream failed")
+        #expect(status402 == StreamFailureDiagnosis(
+            kind: .unavailable,
+            message: "Provider account inactive or limit reached (HTTP 402).",
+            isRecoverable: false
+        ))
+
+        let status429 = StreamFailureClassifier.classifyHTTPStatus(429, fallbackMessage: "Stream failed")
+        #expect(status429 == StreamFailureDiagnosis(
+            kind: .unavailable,
+            message: "Too many connections or requests (HTTP 429).",
+            isRecoverable: false
+        ))
+
+        let status500 = StreamFailureClassifier.classifyHTTPStatus(500, fallbackMessage: "Stream failed")
+        #expect(status500 == StreamFailureDiagnosis(
+            kind: .unavailable,
+            message: "Server error (HTTP 500).",
+            isRecoverable: false
+        ))
+
+        let status502 = StreamFailureClassifier.classifyHTTPStatus(502, fallbackMessage: "Stream failed")
+        #expect(status502 == StreamFailureDiagnosis(
+            kind: .unavailable,
+            message: "Upstream source unreachable (HTTP 502).",
+            isRecoverable: false
+        ))
 
         let status503 = StreamFailureClassifier.classifyHTTPStatus(503, fallbackMessage: "Temp unavailable")
         #expect(status503 == StreamFailureDiagnosis(
-            kind: .general,
-            message: "Temp unavailable",
-            isRecoverable: true
+            kind: .unavailable,
+            message: "Server temporarily overloaded (HTTP 503).",
+            isRecoverable: false
+        ))
+
+        let status504 = StreamFailureClassifier.classifyHTTPStatus(504, fallbackMessage: "Stream failed")
+        #expect(status504 == StreamFailureDiagnosis(
+            kind: .unavailable,
+            message: "Upstream source unreachable (HTTP 504).",
+            isRecoverable: false
         ))
 
         #expect(StreamFailureClassifier.isGeoBlockedHint(categoryName: "Regional (Geo-blocked)", channelName: "BBC One"))
@@ -353,7 +412,7 @@ struct ChannelZapperTests {
         #expect(store.playbackState == .buffering)
 
         await waitUntil {
-            store.playbackState == .failed("Stream stalled.", kind: .general)
+            store.playbackState == .failed("Stream stalled while buffering.", kind: .general)
         }
         #expect(probeState.eventsSeenDuringProbe.last == "stop")
         #expect(mock.events.last == "stop")
@@ -406,7 +465,7 @@ struct ChannelZapperTests {
         store.toggleDeinterlace()
         #expect(!store.isDeinterlaceEnabled)
 
-        mock.failRemainingCount = 1
+        mock.failRemainingCount = 0
         store.engineDidFail(message: "Transient drop", recoverable: true)
         await waitUntil { mock.loadedRequests.count == 2 && store.playbackState == .playing }
         #expect(mock.loadedRequests.last?.autoDeinterlace == false)
@@ -434,6 +493,292 @@ struct ChannelZapperTests {
         } else {
             Issue.record("Expected failed state on invalid URL zap")
         }
+    }
+
+    @Test("Mid-stream reconnect advances past brief playing blips instead of looping at 1/2")
+    func midStreamReconnectAdvancesAndDoesNotLoopOnBriefPlayingBlip() async {
+        let mock = MockPlaybackEngine()
+        mock.autoEmitPlayingOnLoad = false
+        let store = PlayerStore(
+            initialEngineType: .vlc,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [.zero, .zero],
+            stablePlaybackResetDelay: .seconds(5),
+            failureClassifier: { _, message, _, _ in
+                StreamFailureDiagnosis(kind: .general, message: message, isRecoverable: true)
+            },
+            engineFactory: { _ in mock }
+        )
+
+        let server = makeServer()
+        let ch1 = makeMatchedChannel(serverID: server.id, streamID: 850, name: "Flaky Stream")
+
+        store.zap(to: ch1, server: server, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { mock.loadedRequests.count == 1 }
+        store.engineDidUpdateState(.playing)
+        #expect(store.playbackState == .playing)
+
+        // First drop enters 1/2.
+        store.engineDidFail(message: "Mid-stream drop", recoverable: true)
+        await waitUntil {
+            store.playbackState == .reconnecting(attempt: 1, maxAttempts: 2)
+                && mock.loadedRequests.count == 2
+        }
+        #expect(store.playbackState == .reconnecting(attempt: 1, maxAttempts: 2))
+
+        // Brief playing blip and buffering must not reset reconnectAttempt immediately.
+        store.engineDidUpdateState(.playing)
+        #expect(store.playbackState == .playing)
+        store.engineDidUpdateState(.buffering)
+        #expect(store.playbackState == .buffering)
+
+        // Second drop advances to 2/2 instead of sticking at 1/2.
+        store.engineDidFail(message: "Dropped again", recoverable: true)
+        await waitUntil {
+            store.playbackState == .reconnecting(attempt: 2, maxAttempts: 2)
+                && mock.loadedRequests.count == 3
+        }
+        #expect(store.playbackState == .reconnecting(attempt: 2, maxAttempts: 2))
+
+        // Another brief playing blip before third drop reaches terminal .failed state.
+        store.engineDidUpdateState(.playing)
+        store.engineDidFail(message: "Dropped third time", recoverable: true)
+        await waitUntil {
+            if case .failed = store.playbackState {
+                return true
+            }
+            return false
+        }
+
+        if case .failed(_, let kind) = store.playbackState {
+            #expect(kind == .general)
+        } else {
+            Issue.record("Expected terminal failure after exhausting reconnect attempts")
+        }
+        #expect(mock.loadedRequests.count == 3)
+    }
+
+    @Test("Sustained playback longer than stable delay resets reconnect counter")
+    func sustainedPlaybackResetsReconnectCounter() async {
+        let mock = MockPlaybackEngine()
+        mock.autoEmitPlayingOnLoad = false
+        let store = PlayerStore(
+            initialEngineType: .vlc,
+            sameServerTeardownDelay: .zero,
+            reconnectDelays: [.zero],
+            stablePlaybackResetDelay: .milliseconds(30),
+            failureClassifier: { _, message, _, _ in
+                StreamFailureDiagnosis(kind: .general, message: message, isRecoverable: true)
+            },
+            engineFactory: { _ in mock }
+        )
+
+        let server = makeServer()
+        let ch1 = makeMatchedChannel(serverID: server.id, streamID: 851, name: "Recovering Stream")
+
+        store.zap(to: ch1, server: server, engineType: .vlc, autoDeinterlace: true, allowsPiP: true)
+        await waitUntil { mock.loadedRequests.count == 1 }
+        store.engineDidUpdateState(.playing)
+
+        store.engineDidFail(message: "Transient drop", recoverable: true)
+        await waitUntil {
+            store.playbackState == .reconnecting(attempt: 1, maxAttempts: 1)
+                && mock.loadedRequests.count == 2
+        }
+
+        store.engineDidUpdateState(.playing)
+        try? await Task.sleep(for: .milliseconds(60))
+
+        store.engineDidFail(message: "Later drop", recoverable: true)
+        await waitUntil {
+            store.playbackState == .reconnecting(attempt: 1, maxAttempts: 1)
+                && mock.loadedRequests.count == 3
+        }
+        #expect(store.playbackState == .reconnecting(attempt: 1, maxAttempts: 1))
+
+        store.engineDidUpdateState(.playing)
+        #expect(store.playbackState == .playing)
+    }
+
+    @Test("Classifies network errors and invalid 200 OK stream responses")
+    func classifiesNetworkErrorsAndInvalidSuccessBodies() {
+        #expect(
+            StreamFailureClassifier.classifyNetworkError(
+                URLError(.cannotFindHost),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .unavailable,
+                message: "Stream host not found (DNS error).",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifyNetworkError(
+                URLError(.dnsLookupFailed),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .unavailable,
+                message: "Stream host not found (DNS error).",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifyNetworkError(
+                URLError(.cannotConnectToHost),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .unavailable,
+                message: "Could not reach stream server.",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifyNetworkError(
+                URLError(.serverCertificateUntrusted),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .unavailable,
+                message: "Secure connection (TLS) failed.",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifyNetworkError(
+                URLError(.notConnectedToInternet),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .unavailable,
+                message: "No internet connection.",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifyNetworkError(
+                URLError(.timedOut),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .timedOut,
+                message: "Stream server didn't respond in time.",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifyNetworkError(
+                URLError(.badURL),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .unavailable,
+                message: "Invalid stream URL.",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifyNetworkError(
+                URLError(.networkConnectionLost),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .general,
+                message: "Connection dropped by server.",
+                isRecoverable: true
+            )
+        )
+
+        #expect(
+            StreamFailureClassifier.classifySuccessResponse(
+                contentType: "text/html",
+                pathExtension: "",
+                contentLengthHeader: nil,
+                bodyData: Data("<html><body>Oops</body></html>".utf8),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .unavailable,
+                message: "Server returned a web page instead of video.",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifySuccessResponse(
+                contentType: "text/html",
+                pathExtension: "",
+                contentLengthHeader: nil,
+                bodyData: Data("<html>Not available in your country</html>".utf8),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .geoBlocked,
+                message: "Geo-blocked in your region.",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifySuccessResponse(
+                contentType: "video/mp2t",
+                pathExtension: "ts",
+                contentLengthHeader: "0",
+                bodyData: Data(),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .unavailable,
+                message: "Channel returned an empty stream.",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifySuccessResponse(
+                contentType: "video/mp2t",
+                pathExtension: "ts",
+                contentLengthHeader: "0",
+                bodyData: nil,
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .unavailable,
+                message: "Channel returned an empty stream.",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifySuccessResponse(
+                contentType: "application/vnd.apple.mpegurl",
+                pathExtension: "m3u8",
+                contentLengthHeader: nil,
+                bodyData: Data("channel offline".utf8),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .unavailable,
+                message: "Invalid or offline stream playlist.",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifySuccessResponse(
+                contentType: "application/json",
+                pathExtension: "",
+                contentLengthHeader: nil,
+                bodyData: Data("{\"error\":\"offline\"}".utf8),
+                fallbackMessage: "Fallback"
+            ) == StreamFailureDiagnosis(
+                kind: .unavailable,
+                message: "Server returned an error instead of video.",
+                isRecoverable: false
+            )
+        )
+        #expect(
+            StreamFailureClassifier.classifySuccessResponse(
+                contentType: "application/vnd.apple.mpegurl",
+                pathExtension: "m3u8",
+                contentLengthHeader: nil,
+                bodyData: Data("#EXTM3U\n#EXTINF:-1,\nseg.ts\n".utf8),
+                fallbackMessage: "Fallback"
+            ) == nil
+        )
+        #expect(
+            StreamFailureClassifier.classifySuccessResponse(
+                contentType: "",
+                pathExtension: "",
+                contentLengthHeader: nil,
+                bodyData: Data([0x47, 0x40, 0x00, 0xFF, 0xFE]),
+                fallbackMessage: "Fallback"
+            ) == nil
+        )
     }
 
     private func waitUntil(

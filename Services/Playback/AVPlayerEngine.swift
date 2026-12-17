@@ -328,7 +328,7 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
                 notifyFailure(
                     for: item,
                     error: nil,
-                    fallbackMessage: "Media services were reset. Reconnecting..."
+                    fallbackMessage: "Media services were reset."
                 )
             }
         }
@@ -477,17 +477,17 @@ final class AVPlayerEngine: NSObject, PlaybackEngine, AVPictureInPictureControll
         let statusCode = recentErrorEvent?.errorStatusCode
         if statusCode == 403 || statusCode == 451 || nsError?.code == -12660 {
             delegate?.engineDidFail(
-                message: "This channel appears to be geo-blocked in your region.",
+                message: "Geo-blocked in your region.",
                 recoverable: false
             )
         } else if statusCode == 404 || statusCode == 410 || nsError?.code == -12938 || nsError?.code == -12661 {
             delegate?.engineDidFail(
-                message: "Stream is offline or unavailable.",
+                message: "Channel is offline or unavailable.",
                 recoverable: false
             )
         } else if statusCode == 401 {
             delegate?.engineDidFail(
-                message: "Stream authorization failed (HTTP 401).",
+                message: "Server rejected login credentials (HTTP 401).",
                 recoverable: false
             )
         } else {

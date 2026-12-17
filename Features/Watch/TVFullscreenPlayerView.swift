@@ -1,4 +1,5 @@
 #if os(tvOS)
+import SwiftData
 import SwiftUI
 
 struct TVFullscreenPlayerView: View {
@@ -14,10 +15,15 @@ struct TVFullscreenPlayerView: View {
         case exitButton
         case retryButton
         case failedNextButton
+        case drawerCloseButton
         case drawerChannel(String)
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.modelContext) private var modelContext
+    @Environment(AppStore.self) private var appStore
+    @Environment(ServerStore.self) private var serverStore
+    @Environment(SportsGridStore.self) private var sportsGridStore
     @Environment(PlayerStore.self) private var playerStore
 
     let channels: [MatchedChannel]
@@ -32,9 +38,16 @@ struct TVFullscreenPlayerView: View {
     @State private var showHUD = false
     @State private var showZapBanner = true
     @State private var isDrawerOpen = false
+    @State private var liveProgramsByChannelID: [String: LiveProgramSummary] = [:]
+    @State private var epgRefreshTick = 0
     @State private var hideHUDTask: Task<Void, Never>?
     @State private var hideBannerTask: Task<Void, Never>?
     @FocusState private var focusTarget: TVPlayerFocus?
+
+    private var drawerEPGTrigger: String {
+        let ids = channels.map(\.channel.id).joined(separator: ",")
+        return "\(ids)|\(serverStore.epgRevision)|\(sportsGridStore.matchRevision)|\(isDrawerOpen)|\(epgRefreshTick)"
+    }
 
     private var activeIndex: Int? {
         guard let activeID = playerStore.activeChannel?.id else { return nil }
@@ -103,6 +116,16 @@ struct TVFullscreenPlayerView: View {
                 .padding(.trailing, 32)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
+        }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled else { break }
+                epgRefreshTick &+= 1
+            }
+        }
+        .task(id: drawerEPGTrigger) {
+            await resolveDrawerLivePrograms()
         }
         .onAppear {
             playerStore.registerVideoSurfaceVisible()
@@ -185,16 +208,20 @@ struct TVFullscreenPlayerView: View {
                     }
 
                     HStack(spacing: 8) {
-                        if let eventTitle, !eventTitle.isEmpty {
-                            Text(eventTitle)
-                                .font(.callout)
-                                .foregroundStyle(.white.opacity(0.85))
-                                .lineLimit(1)
-
-                            Text("•")
-                                .foregroundStyle(.white.opacity(0.45))
+                        let liveProgram = liveProgramsByChannelID[active.channel.id]?.title
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let bannerSubtitle: String? = if let eventTitle, !eventTitle.isEmpty {
+                            eventTitle
+                        } else if let liveProgram, !liveProgram.isEmpty {
+                            liveProgram
                         } else if let competitionLabel, !competitionLabel.isEmpty {
-                            Text(competitionLabel)
+                            competitionLabel
+                        } else {
+                            nil
+                        }
+
+                        if let bannerSubtitle {
+                            Text(bannerSubtitle)
                                 .font(.callout)
                                 .foregroundStyle(.white.opacity(0.85))
                                 .lineLimit(1)
@@ -347,35 +374,43 @@ struct TVFullscreenPlayerView: View {
 
     private var channelSwitcherDrawer: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Switch Channel (\(channels.count))")
+            HStack(spacing: 12) {
+                Text("Channels")
                     .font(.headline)
-                    .foregroundStyle(Theme.textPrimary)
+                    .foregroundStyle(.white)
+
+                Text("\(channels.count)")
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.white.opacity(0.12), in: Capsule())
 
                 Spacer()
 
-                Button("Close", systemImage: "xmark.circle.fill", action: closeDrawer)
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.bordered)
+                TVOverlayCloseButton(action: closeDrawer)
+                    .focused($focusTarget, equals: .drawerCloseButton)
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 22)
+            .padding(.horizontal, 24)
+            .padding(.top, 24)
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 12) {
+                    LazyVStack(spacing: 10) {
                         ForEach(channels) { matched in
                             let isSelected = matched.id == playerStore.activeChannel?.id
-                            TVChannelRow(
+                            TVOverlayChannelRow(
                                 matched: matched,
                                 isSelected: isSelected,
                                 isRecentlyFailed: playerStore.healthTracker.isRecentlyFailed(matched.channel.id),
-                                hintWhenSelected: "Now Playing",
+                                currentProgramTitle: liveProgramsByChannelID[matched.channel.id]?.title,
                                 onSelect: {
-                                    if !isSelected {
+                                    if isSelected {
+                                        closeDrawer()
+                                    } else {
                                         onSelectChannel(matched)
                                     }
-                                    closeDrawer()
                                 },
                                 onToggleFavorite: {
                                     onToggleFavorite(matched)
@@ -385,92 +420,121 @@ struct TVFullscreenPlayerView: View {
                             .focused($focusTarget, equals: .drawerChannel(matched.id))
                         }
                     }
-                    .padding(.horizontal, 22)
-                    .padding(.top, 6)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 4)
                     .padding(.bottom, 22)
                 }
-                .onAppear {
-                    if let targetID = playerStore.activeChannel?.id ?? channels.first?.id {
-                        proxy.scrollTo(targetID, anchor: .center)
+                .task {
+                    guard let targetID = playerStore.activeChannel?.id ?? channels.first?.id,
+                          !targetID.isEmpty else {
+                        return
                     }
+                    proxy.scrollTo(targetID, anchor: .center)
+                    focusTarget = .drawerChannel(targetID)
+                    await Task.yield()
+                    guard !Task.isCancelled, isDrawerOpen else { return }
+                    proxy.scrollTo(targetID, anchor: .center)
+                    focusTarget = .drawerChannel(targetID)
                 }
             }
         }
         .frame(width: 560)
         .frame(maxHeight: .infinity)
-        .background(.ultraThinMaterial, in: .rect(cornerRadius: 24))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24)
-                .strokeBorder(.white.opacity(0.18), lineWidth: 1)
-        }
+        .glassEffect(.regular.tint(.black.opacity(0.16)), in: .rect(cornerRadius: 28))
         .focusSection()
+        .defaultFocus(
+            $focusTarget,
+            .drawerChannel(playerStore.activeChannel?.id ?? channels.first?.id ?? "")
+        )
     }
 
     @ViewBuilder
     private var centerStatusOverlay: some View {
-        switch playerStore.playbackState {
-        case .connecting, .buffering:
-            ProgressView()
-                .tint(.white)
-                .padding(22)
-                .background(.ultraThinMaterial, in: Circle())
-                .allowsHitTesting(false)
-
-        case .reconnecting(let attempt, let maxAttempts):
-            VStack(spacing: 10) {
+        Group {
+            switch playerStore.playbackState {
+            case .connecting, .buffering:
                 ProgressView()
                     .tint(.white)
-                Text("Reconnecting (\(attempt)/\(maxAttempts))...")
-                    .font(.callout)
-                    .foregroundStyle(.white)
-            }
-            .padding(22)
-            .background(.ultraThinMaterial, in: .rect(cornerRadius: 16))
-            .allowsHitTesting(false)
+                    .padding(22)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .allowsHitTesting(false)
 
-        case .failed(let message, let kind):
-            VStack(spacing: 16) {
-                Label(kind.alertTitle, systemImage: kind.symbolName)
-                    .font(.title3)
-                    .bold()
-                    .foregroundStyle(Theme.warningAmber)
-
-                Text(message)
-                    .font(.callout)
-                    .foregroundStyle(.white.opacity(0.85))
-                    .multilineTextAlignment(.center)
-                    .lineLimit(3)
-
-                HStack(spacing: 16) {
-                    Button("Retry", systemImage: "arrow.clockwise", action: onRetry)
-                        .buttonStyle(.bordered)
-                        .focused($focusTarget, equals: .retryButton)
-
-                    if channels.count > 1 {
-                        Button("Next Channel", systemImage: "forward.fill", action: onNextChannel)
-                            .buttonStyle(.borderedProminent)
-                            .focused($focusTarget, equals: .failedNextButton)
-
-                        Button("Channels", systemImage: "list.bullet", action: openDrawer)
-                            .buttonStyle(.bordered)
-                    }
-
-                    Button("Exit", systemImage: "xmark", action: onDismiss)
-                        .buttonStyle(.bordered)
+            case .reconnecting(let attempt, let maxAttempts):
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .tint(.white)
+                    Text("Reconnecting (\(attempt)/\(maxAttempts))...")
+                        .font(.callout)
+                        .foregroundStyle(.white)
                 }
-                .focusSection()
-            }
-            .padding(28)
-            .background(Theme.surfacePrimary.opacity(0.94), in: .rect(cornerRadius: 20))
-            .overlay {
-                RoundedRectangle(cornerRadius: 20)
-                    .strokeBorder(Theme.borderHairline, lineWidth: 1)
-            }
-            .padding(.horizontal, 80)
+                .padding(22)
+                .background(.ultraThinMaterial, in: .rect(cornerRadius: 16))
+                .allowsHitTesting(false)
 
-        case .idle, .playing, .paused:
-            EmptyView()
+            case .failed(let message, let kind):
+                if isDrawerOpen {
+                    VStack(spacing: 10) {
+                        Label(kind.alertTitle, systemImage: kind.symbolName)
+                            .font(.headline)
+                            .foregroundStyle(Theme.warningAmber)
+
+                        Text(message)
+                            .font(.callout)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(3)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
+                    .glassEffect(.regular.tint(.black.opacity(0.24)), in: .rect(cornerRadius: 20))
+                    .padding(.horizontal, 48)
+                    .allowsHitTesting(false)
+                } else {
+                    VStack(spacing: 16) {
+                        Label(kind.alertTitle, systemImage: kind.symbolName)
+                            .font(.title3)
+                            .bold()
+                            .foregroundStyle(Theme.warningAmber)
+
+                        Text(message)
+                            .font(.callout)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(3)
+
+                        HStack(spacing: 16) {
+                            Button("Retry", systemImage: "arrow.clockwise", action: onRetry)
+                                .buttonStyle(.bordered)
+                                .focused($focusTarget, equals: .retryButton)
+
+                            if channels.count > 1 {
+                                Button("Next Channel", systemImage: "forward.fill", action: onNextChannel)
+                                    .buttonStyle(.borderedProminent)
+                                    .focused($focusTarget, equals: .failedNextButton)
+
+                                Button("Channels", systemImage: "list.bullet", action: openDrawer)
+                                    .buttonStyle(.bordered)
+                            }
+
+                            Button("Exit", systemImage: "xmark", action: onDismiss)
+                                .buttonStyle(.bordered)
+                        }
+                        .focusSection()
+                    }
+                    .padding(28)
+                    .background(Theme.surfacePrimary.opacity(0.94), in: .rect(cornerRadius: 20))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 20)
+                            .strokeBorder(Theme.borderHairline, lineWidth: 1)
+                    }
+                    .padding(.horizontal, 80)
+                }
+
+            case .idle, .playing, .paused:
+                EmptyView()
+            }
         }
+        .padding(.trailing, isDrawerOpen ? 580 : 0)
     }
 
     private func handleCanvasMove(_ direction: MoveCommandDirection) {
@@ -629,6 +693,56 @@ struct TVFullscreenPlayerView: View {
         }
     }
 
+    private func resolveDrawerLivePrograms() async {
+        guard !channels.isEmpty else {
+            liveProgramsByChannelID = [:]
+            return
+        }
+        let now = Date.now
+        if modelContext.hasChanges {
+            try? modelContext.save()
+        }
+        let localEPGByKey = await LiveEPGResolver.fetchLiveLocalEPGByKeyAsync(
+            from: modelContext.container,
+            at: now
+        )
+        guard !Task.isCancelled else { return }
+
+        let liveEventsByChannelID = LiveEPGResolver.liveSportsEventsByChannelID(
+            events: sportsGridStore.events,
+            matchedChannelsByEventID: sportsGridStore.matchedChannelsByEventID,
+            at: now
+        )
+        let initial = await LiveEPGResolver.resolveCurrentProgramsAsync(
+            for: channels,
+            localEPGByKey: localEPGByKey,
+            heyWhatsOnSchedules: sportsGridStore.heyWhatsOnChannelSchedules,
+            liveEventsByChannelID: liveEventsByChannelID,
+            at: now
+        )
+        guard !Task.isCancelled else { return }
+        liveProgramsByChannelID = initial
+
+        let hasUnmatched = channels.contains { initial[$0.channel.id] == nil }
+        if hasUnmatched && sportsGridStore.heyWhatsOnChannelSchedules.isEmpty {
+            let targetRegions = LiveEPGResolver.targetRegions(
+                for: channels.map(\.channel.region),
+                preferredRegions: appStore.preferredRegions
+            )
+            let schedules = await sportsGridStore.loadChannelSchedules(for: targetRegions)
+            guard !Task.isCancelled, !schedules.isEmpty else { return }
+            let updated = await LiveEPGResolver.resolveCurrentProgramsAsync(
+                for: channels,
+                localEPGByKey: localEPGByKey,
+                heyWhatsOnSchedules: schedules,
+                liveEventsByChannelID: liveEventsByChannelID,
+                at: Date.now
+            )
+            guard !Task.isCancelled else { return }
+            liveProgramsByChannelID = updated
+        }
+    }
+
     private func telemetryBadgeText(_ telemetry: StreamTelemetry) -> String {
         if let kbps = telemetry.videoBitrateKbps, kbps > 0 {
             if kbps >= 1000 {
@@ -680,6 +794,52 @@ private struct TVHUDButtonStyle: ButtonStyle {
                 .scaleEffect(configuration.isPressed ? 0.95 : (isFocused ? 1.08 : 1.0))
                 .animation(.snappy(duration: 0.15), value: isFocused)
                 .animation(.snappy(duration: 0.12), value: configuration.isPressed)
+        }
+    }
+}
+
+private struct TVOverlayCloseButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button("Close", systemImage: "xmark", action: action)
+            .labelStyle(.iconOnly)
+            .buttonStyle(TVOverlayCloseButtonStyle())
+    }
+}
+
+private struct TVOverlayCloseButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        CloseButtonContainer(configuration: configuration)
+    }
+
+    private struct CloseButtonContainer: View {
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.isFocused) private var isFocused
+        let configuration: Configuration
+
+        var body: some View {
+            let scale: Double = if reduceMotion {
+                1.0
+            } else if configuration.isPressed {
+                0.94
+            } else if isFocused {
+                1.08
+            } else {
+                1.0
+            }
+
+            configuration.label
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(isFocused ? Color.white : Color.white.opacity(0.85))
+                .frame(width: 44, height: 44)
+                .background(
+                    Circle().fill(Color.white.opacity(isFocused ? 0.30 : 0.12))
+                )
+                .scaleEffect(scale)
+                .shadow(color: isFocused ? .black.opacity(0.28) : .clear, radius: 10, y: 4)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.15), value: isFocused)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.12), value: configuration.isPressed)
         }
     }
 }

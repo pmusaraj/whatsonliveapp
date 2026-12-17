@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 import Testing
 @testable import WhatsOnLive
 
@@ -276,5 +277,131 @@ struct ChannelsBrowserViewModelTests {
         #expect(viewModel.displayedItems[75].isFavorite == false)
         #expect(viewModel.filteredItems[75].isFavorite == false)
         #expect(viewModel.item(for: items[75].id)?.isFavorite == false)
+    }
+
+    @Test("Slices fixed-size playback window centered around active channel ID")
+    func slicesWindowAroundActiveChannel() {
+        let serverID = UUID()
+        let sportsKey = "\(serverID.uuidString):1"
+        let items = (0..<150).map { index in
+            makeItem(serverID: serverID, index: index, categoryID: "1", categoryName: "Sports")
+        }
+
+        let viewModel = ChannelsBrowserViewModel(pageSize: 50)
+        viewModel.configure(
+            items: items,
+            categories: [(id: sportsKey, serverID: serverID, name: "Sports", isAdult: false)],
+            serverNamesByID: [serverID: "Main IPTV"],
+            showAdultContent: false
+        )
+
+        let headWindow = viewModel.windowChannelIDs(around: items[5].id, maxWindow: 80)
+        #expect(headWindow.count == 80)
+        #expect(headWindow.first == items[0].id)
+        #expect(headWindow.last == items[79].id)
+
+        let middleWindow = viewModel.windowChannelIDs(around: items[75].id, maxWindow: 80)
+        #expect(middleWindow.count == 80)
+        #expect(middleWindow.first == items[35].id)
+        #expect(middleWindow.last == items[114].id)
+        #expect(middleWindow.contains(items[75].id))
+
+        let tailWindow = viewModel.windowChannelIDs(around: items[145].id, maxWindow: 80)
+        #expect(tailWindow.count == 80)
+        #expect(tailWindow.first == items[70].id)
+        #expect(tailWindow.last == items[149].id)
+
+        let missingWindow = viewModel.windowChannelIDs(around: "missing:999", maxWindow: 80)
+        #expect(missingWindow.count == 80)
+        #expect(missingWindow.first == "missing:999")
+    }
+
+    @Test("Loads SwiftData catalog on background context with optional search text")
+    func loadsCatalogOffMainThreadFromSwiftData() async throws {
+        let schema = Schema([
+            XtreamServer.self,
+            LiveCategory.self,
+            LiveChannel.self,
+            EPGProgram.self,
+            ChannelOverride.self
+        ])
+        let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: schema, configurations: [configuration])
+        let context = ModelContext(container)
+
+        let serverA = XtreamServer(name: "Server A", baseURL: "http://a.example.com", username: "u", password: "p", colorToken: .blue)
+        let serverB = XtreamServer(name: "Server B", baseURL: "http://b.example.com", username: "u", password: "p", colorToken: .green)
+        context.insert(serverA)
+        context.insert(serverB)
+
+        context.insert(LiveCategory(serverID: serverA.id, categoryID: "1", name: "Sports", isSportsDetected: true, isEnabled: true))
+        context.insert(LiveCategory(serverID: serverB.id, categoryID: "2", name: "XXX Adult", isSportsDetected: false, isEnabled: false))
+
+        let sportsChannel = LiveChannel(
+            serverID: serverA.id,
+            streamID: 10,
+            name: "UK: Sky Sports Main Event",
+            normalizedName: "sky sports main event",
+            canonicalNetworkID: "sky-sports-main-event",
+            region: .uk,
+            resolutionTier: .fhd,
+            fpsHint: 50,
+            isRaw: false,
+            isBackup: false,
+            isEventChannel: false,
+            categoryID: "1",
+            categoryName: "Sports",
+            epgChannelID: "sky.main.uk",
+            iconURL: "",
+            isFavorite: false,
+            resolvedEPGChannelID: "sky.main.resolved"
+        )
+        let adultChannel = LiveChannel(
+            serverID: serverB.id,
+            streamID: 20,
+            name: "Adult Channel",
+            normalizedName: "adult channel",
+            canonicalNetworkID: nil,
+            region: .other,
+            resolutionTier: .hd,
+            fpsHint: nil,
+            isRaw: false,
+            isBackup: false,
+            isEventChannel: false,
+            categoryID: "2",
+            categoryName: "XXX Adult",
+            epgChannelID: "",
+            iconURL: "",
+            isFavorite: false
+        )
+        context.insert(sportsChannel)
+        context.insert(adultChannel)
+        try context.save()
+
+        let searchEnabledVM = ChannelsBrowserViewModel(pageSize: 50)
+        await searchEnabledVM.loadIfNeeded(
+            from: context,
+            catalogRevision: 1,
+            epgRevision: 2,
+            showAdultContent: false,
+            includeSearchText: true
+        )
+        #expect(!searchEnabledVM.isLoading)
+        #expect(searchEnabledVM.displayedItems.count == 1)
+        #expect(searchEnabledVM.displayedItems.first?.resolvedEPGChannelID == "sky.main.resolved")
+        #expect(searchEnabledVM.displayedItems.first?.searchableText.contains("sky.main.uk") == true)
+        #expect(searchEnabledVM.serverOptions.count == 2)
+        #expect(searchEnabledVM.categoryOptions.count == 1)
+
+        let noSearchVM = ChannelsBrowserViewModel(pageSize: 50)
+        await noSearchVM.loadIfNeeded(
+            from: context,
+            catalogRevision: 1,
+            epgRevision: 2,
+            showAdultContent: false,
+            includeSearchText: false
+        )
+        #expect(noSearchVM.displayedItems.count == 1)
+        #expect(noSearchVM.displayedItems.first?.searchableText.isEmpty == true)
     }
 }

@@ -318,6 +318,11 @@ final class CloudSyncStore {
                     serverStore.pendingSyncedRecentChannelsByServerID[serverID] = watchedAtByStreamID
                 }
             }
+            for serverID in syncableServerIDs where !serversWithLocalChannels.contains(serverID) {
+                if (recentMerge.mergedEntriesByServerID[serverID] ?? []).isEmpty {
+                    serverStore.pendingSyncedRecentChannelsByServerID.removeValue(forKey: serverID)
+                }
+            }
 
             // 4. Merge ChannelOverrides.
             let localOverrides = (try? modelContext.fetch(FetchDescriptor<ChannelOverride>())) ?? []
@@ -424,6 +429,8 @@ final class CloudSyncStore {
             if !serverMerge.serversToUpsert.isEmpty || !serverMerge.serverIDsToDelete.isEmpty {
                 serverStore.notifySyncedServerListChanged()
             }
+
+            isApplyingRemoteChanges = false
 
             // 6. Push merged local deltas to CloudKit.
             try await service.savePayloads(

@@ -11,6 +11,7 @@ struct ChannelLogoBadge: View {
     let channelName: String
     var serverColorToken: ServerColorToken?
     var size: Double = 36
+    var isGlassStyle: Bool = false
 
     @State private var loadedImage: UIImage?
     @State private var loadedURL: URL?
@@ -50,7 +51,7 @@ struct ChannelLogoBadge: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 8)
-                .fill(Theme.surfaceSecondary)
+                .fill(isGlassStyle ? Color.white.opacity(0.10) : Theme.surfaceSecondary)
 
             if let displayedImage {
                 Image(uiImage: displayedImage)
@@ -64,8 +65,10 @@ struct ChannelLogoBadge: View {
         .frame(width: size, height: size)
         .clipShape(.rect(cornerRadius: 8))
         .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
+            if !isGlassStyle {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Theme.borderHairline, lineWidth: 0.5)
+            }
         }
         .overlay(alignment: .bottomTrailing) {
             if let serverColorToken {

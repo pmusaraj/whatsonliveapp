@@ -32,9 +32,9 @@ private struct TVTabBarPinningBridge: UIViewControllerRepresentable {
 
 @MainActor
 private final class TVTabBarPinningController: UIViewController {
-    /// A static non-scrolling dummy scroll view passed to ancestor view controllers so
+    /// A per-instance non-scrolling dummy scroll view passed to ancestor view controllers so
     /// UITabBarController does not bind to and auto-hide the top tab bar when child content scrolls.
-    private static let pinnedScrollView: UIScrollView = {
+    private let pinnedScrollView: UIScrollView = {
         let scrollView = UIScrollView()
         scrollView.isScrollEnabled = false
         scrollView.isUserInteractionEnabled = false
@@ -75,7 +75,9 @@ private final class TVTabBarPinningController: UIViewController {
             if controller is UITabBarController {
                 break
             }
-            controller.setContentScrollView(Self.pinnedScrollView, for: .top)
+            if controller.contentScrollView(for: .top) !== pinnedScrollView {
+                controller.setContentScrollView(pinnedScrollView, for: .top)
+            }
             current = controller.parent
         }
         if let tabBarController, tabBarController.isTabBarHidden {

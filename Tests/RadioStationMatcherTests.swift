@@ -1,6 +1,7 @@
 import Foundation
 import MediaPlayer
 import Testing
+import UIKit
 @testable import WhatsOnLive
 
 private final class RadioMockURLProtocol: URLProtocol, @unchecked Sendable {
@@ -434,6 +435,7 @@ struct RadioStationMatcherTests {
         #expect(info[MPMediaItemPropertyTitle] as? String == "Real Madrid vs Barcelona")
         #expect(info[MPMediaItemPropertyArtist] as? String == "Cadena SER · ES")
         #expect(info[MPMediaItemPropertyAlbumTitle] as? String == "LaLiga")
+        #expect(info[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork != nil)
         #expect(info[MPNowPlayingInfoPropertyIsLiveStream] as? Bool == true)
         #expect(info[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 1.0)
     }
@@ -677,5 +679,181 @@ struct RadioStationMatcherTests {
         }
 
         #expect(elapsed < .seconds(1))
+    }
+
+    @Test("Separates talkSPORT and talkSPORT 2 and prefers audio talkSPORT Live over HLS video")
+    func separatesTalkSportAndTalkSport2() {
+        let serverID = UUID()
+        let server = makeServer(id: serverID)
+
+        let channels = [
+            makeChannel(
+                serverID: serverID,
+                streamID: 1,
+                name: "talkSPORT",
+                categoryName: "UK",
+                epgChannelID: "talkSPORT.uk",
+                directStreamURL: "https://af7a8b4e.wurl.com/master/talksport/playlist.m3u8",
+                isRadio: false
+            ),
+            makeChannel(
+                serverID: serverID,
+                streamID: 2,
+                name: "talkSPORT 2",
+                categoryName: "Sports Radio",
+                epgChannelID: "talkSPORT2.uk",
+                directStreamURL: "https://radio.talksport.com/stream2",
+                isRadio: true,
+                languageHint: "en"
+            ),
+            makeChannel(
+                serverID: serverID,
+                streamID: 3,
+                name: "talkSPORT Live",
+                categoryName: "Sports Radio",
+                epgChannelID: "talkSPORT.radio",
+                directStreamURL: "https://radio.talksport.com/stream",
+                isRadio: true,
+                languageHint: "en"
+            )
+        ]
+
+        let matches = RadioStationMatcher.match(
+            stations: BuiltInRadioStations.all,
+            channels: channels,
+            serversByID: [serverID: server]
+        )
+
+        #expect(matches["radio:uk:talksport"]?.first?.resolvedStreamURL?.absoluteString == "https://radio.talksport.com/stream")
+        #expect(matches["radio:uk:talksport-2"]?.first?.resolvedStreamURL?.absoluteString == "https://radio.talksport.com/stream2")
+    }
+
+    @Test("Normalizes legacy remote talkSPORT station, deduplicates event stations, and stays empty without channels")
+    @MainActor
+    func normalizesLegacyStationsDeduplicatesEventsAndRequiresConfiguredFeed() async throws {
+        let legacyStations = [
+            RadioStation(
+                id: "radio:uk:talksport",
+                name: "talkSPORT",
+                shortName: "talkSPORT",
+                showName: "GameDay & Final Whistle",
+                language: .en,
+                country: "UK",
+                mediaKind: .visualRadio,
+                aliases: ["talkSPORT", "talkSPORT Live", "talkSPORT 2", "talkSPORT International"],
+                tvgIDs: ["talkSPORT.uk", "talkSPORT2.uk"],
+                competitions: ["Premier League", "EFL Cup"]
+            )
+        ]
+
+        let normalized = RadioGridStore.normalizedStations(legacyStations)
+        #expect(normalized.map(\.id) == ["radio:uk:talksport", "radio:uk:talksport-2"])
+        #expect(normalized[0].tvgIDs.contains("talkSPORT.radio"))
+        #expect(!normalized[0].tvgIDs.contains("talkSPORT2.uk"))
+        #expect(!normalized[0].aliases.contains("talkSPORT 2"))
+        #expect(normalized[1].tvgIDs.contains("talkSPORT2.uk"))
+
+        let store = RadioGridStore()
+        await store.rematch(channels: [], serversByID: [:], preferredLanguages: BroadcastLanguage.defaultLanguages)
+        #expect(store.playableStations(for: BroadcastLanguage.defaultLanguages).isEmpty)
+
+        let serverID = UUID()
+        let server = makeServer(id: serverID)
+        let channels = [
+            makeChannel(
+                serverID: serverID,
+                streamID: 1,
+                name: "talkSPORT",
+                categoryName: "UK",
+                epgChannelID: "talkSPORT.uk",
+                directStreamURL: "https://af7a8b4e.wurl.com/master/talksport/playlist.m3u8",
+                isRadio: false
+            ),
+            makeChannel(
+                serverID: serverID,
+                streamID: 2,
+                name: "talkSPORT Live",
+                categoryName: "Sports Radio",
+                epgChannelID: "talkSPORT.radio",
+                directStreamURL: "https://radio.talksport.com/stream",
+                isRadio: true,
+                languageHint: "en"
+            ),
+            makeChannel(
+                serverID: serverID,
+                streamID: 3,
+                name: "talkSPORT 2",
+                categoryName: "Sports Radio",
+                epgChannelID: "talkSPORT2.uk",
+                directStreamURL: "https://radio.talksport.com/stream2",
+                isRadio: true,
+                languageHint: "en"
+            )
+        ]
+
+        await store.rematch(channels: channels, serversByID: [serverID: server], preferredLanguages: [.en])
+        let event = SoccerRadioEvent(
+            id: "cup-1",
+            matchupKey: "bournemouth|liverpool",
+            title: "Liverpool v Bournemouth",
+            competition: "EFL Cup",
+            startAt: .now,
+            endAt: .distantFuture,
+            radioStationIDs: ["radio:uk:talksport"]
+        )
+        let eventMatches = store.matchedStations(for: event, languages: [.en])
+        #expect(eventMatches.count == 1)
+        #expect(eventMatches.first?.channel.streamID == 2)
+    }
+
+    @Test("RadioPlaybackController uses station name as Now Playing title when contextTitle is nil")
+    @MainActor
+    func buildsStationNowPlayingInfoWithoutContext() {
+        let serverID = UUID()
+        let server = makeServer(id: serverID)
+        let station = BuiltInRadioStations.all[0] // Cadena SER / Carrusel Deportivo
+        let channel = makeChannel(
+            serverID: serverID,
+            streamID: 9,
+            name: "Cadena SER",
+            directStreamURL: "https://ice.example.com/ser.mp3",
+            isRadio: true
+        )
+        let matched = MatchedRadioStation(
+            id: "\(station.id):\(channel.id)",
+            station: station,
+            channel: channel,
+            server: server,
+            matchReason: "Exact station name match",
+            score: 120
+        )
+
+        let info = RadioPlaybackController.buildNowPlayingInfo(
+            station: matched,
+            contextTitle: nil,
+            competition: "Sports Radio",
+            isPlaying: true
+        )
+
+        #expect(info[MPMediaItemPropertyTitle] as? String == "Cadena SER")
+        #expect(info[MPMediaItemPropertyArtist] as? String == "Carrusel Deportivo · ES")
+        #expect(info[MPMediaItemPropertyAlbumTitle] as? String == "Sports Radio")
+        #expect(info[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork != nil)
+        #expect(info[MPNowPlayingInfoPropertyIsLiveStream] as? Bool == true)
+    }
+
+    @Test("NowPlayingArtworkBuilder renders square default and logo-backed artwork")
+    @MainActor
+    func buildsNowPlayingArtworkImages() throws {
+        let defaultArtwork = NowPlayingArtworkBuilder.defaultRadioArtwork()
+        let renderedDefault = try #require(defaultArtwork.image(at: CGSize(width: 200, height: 200)))
+        #expect(renderedDefault.size.width > 0)
+        #expect(renderedDefault.size.width == renderedDefault.size.height)
+
+        let sampleLogo = try #require(UIImage(systemName: "sportscourt.fill"))
+        let logoArtwork = NowPlayingArtworkBuilder.artwork(fromLogo: sampleLogo)
+        let renderedLogo = try #require(logoArtwork.image(at: CGSize(width: 200, height: 200)))
+        #expect(renderedLogo.size.width > 0)
+        #expect(renderedLogo.size.width == renderedLogo.size.height)
     }
 }
